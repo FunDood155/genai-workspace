@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="studio-csrf" content="{{ csrf }}">
+  <meta name="theme-color" content="#101519">
+  <title>GenAI Agent Studio</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='studio.css') }}">
+  <script src="{{ url_for('static', filename='studio.js') }}" defer></script>
+</head>
+<body>
+  <div class="studio">
+    <aside id="library" class="library" aria-label="Tools and local records">
+      <div class="brand"><span aria-hidden="true">✦</span><strong>GenAI Agent Studio</strong></div>
+      <h2>Local records</h2>
+      <div id="records"><p class="hint">Loading local records…</p></div>
+      <h2>Available tools</h2>
+      <div id="tools"></div>
+      <p class="hint privacy">Tasks, notes, preferences, and run traces are stored on this device.</p>
+    </aside>
+
+    <main class="workspace">
+      <header class="workspace-header">
+        <div><h1>Agent workspace</h1><p id="model" class="hint">Checking Gemini availability…</p></div>
+        <nav aria-label="Studio panels"><a href="#library">Tools</a><a href="#inspector">Trace</a></nav>
+      </header>
+      <section id="workspace-scroll" tabindex="0" aria-label="Current run">
+        <div id="welcome">
+          <span class="welcome-mark" aria-hidden="true">◇</span>
+          <h2>Give the agent a task</h2>
+          <p>Ask a question or request a short workflow. Review the tool calls and approve each proposed local write.</p>
+          <div class="examples">
+            <button type="button" data-example="Calculate 18% GST on 2500 and give the total.">Calculate GST</button>
+            <button type="button" data-example="Calculate 18% GST on 2500, then save the total as a note.">Calculate and save a note</button>
+            <button type="button" data-example="Check tomorrow’s weather in Coimbatore, India. If the maximum chance of rain is at least 50%, create a task to carry an umbrella.">Check weather, then decide</button>
+          </div>
+        </div>
+        <div id="run-content" hidden>
+          <section class="run-card">
+            <h2>Current run</h2>
+            <p id="run-status" class="run-status" role="status"></p>
+            <p id="run-prompt" class="text"></p>
+            <p id="run-summary" class="text"></p>
+            <div id="write-outcomes"></div>
+            <div id="run-actions"><button id="cancel" type="button" hidden>Cancel run</button></div>
+          </section>
+          <section id="approval" class="approval" hidden>
+            <h2>Write approval required</h2>
+            <p id="approval-effect"></p>
+            <pre id="approval-arguments"></pre>
+            <div class="approval-actions">
+              <button id="reject" type="button">Reject</button>
+              <button id="approve" class="primary" type="button">Approve this write</button>
+            </div>
+          </section>
+        </div>
+      </section>
+      <div class="compose-area">
+        <p id="service-message" class="notice" role="status" hidden></p>
+        <p id="request-message" class="notice" role="status" hidden></p>
+        <form id="composer">
+          <label for="prompt">Your request</label>
+          <textarea id="prompt" rows="2" maxlength="4000" required placeholder="Ask the agent to do something…"></textarea>
+          <button id="run" class="primary" type="submit" disabled>Run agent <span aria-hidden="true">↑</span></button>
+        </form>
+        <p class="hint privacy">Gemini receives your prompt, matching preferences, and requested tool results. Weather lookups send location information to <a href="https://open-meteo.com/" rel="noreferrer">Open-Meteo</a>.</p>
+      </div>
+    </main>
+
+    <aside id="inspector" class="inspector" aria-label="Execution trace">
+      <h2>Execution trace</h2>
+      <label for="history">Recent runs</label>
+      <select id="history"><option value="">Choose a run</option></select>
+      <p id="metrics" class="hint">Tool activity appears during a run.</p>
+      <div id="trace"></div>
+    </aside>
+  </div>
+</body>
+</html>
