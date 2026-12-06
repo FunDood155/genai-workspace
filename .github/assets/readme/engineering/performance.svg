@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="370" height="128" viewBox="0 0 370 128" role="img">
+  <title>Connection reuse</title>
+  <desc>Bounded database and HTTP connections. Batched history and fewer round trips.</desc>
+  <rect x=".5" y=".5" width="369" height="127" rx="13" fill="#F5F8F3" stroke="#B4C5B2"/>
+  <rect x="18" y="17" width="34" height="34" rx="8" fill="#E4EDE1"/>
+  <g transform="translate(25 24) scale(0.8333)" color="#355741" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h17m-4-4 4 4-4 4M21 16H4m4-4-4 4 4 4"/></g>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <text x="63" y="41" fill="#24382B" font-size="19" font-weight="650">Connection reuse</text>
+    <text x="19" y="79" fill="#43564A" font-size="15.5">Bounded database and HTTP connections.</text>
+    <text x="19" y="103" fill="#43564A" font-size="15.5">Batched history and fewer round trips.</text>
+  </g>
+</svg>

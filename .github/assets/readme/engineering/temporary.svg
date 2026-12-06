@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="370" height="128" viewBox="0 0 370 128" role="img">
+  <title>Temporary conversations</title>
+  <desc>Optional temporary working history. No durable chat, memory or action writes.</desc>
+  <rect x=".5" y=".5" width="369" height="127" rx="13" fill="#F5F8F3" stroke="#B4C5B2"/>
+  <rect x="18" y="17" width="34" height="34" rx="8" fill="#E4EDE1"/>
+  <g transform="translate(25 24) scale(0.8333)" color="#355741" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5" stroke-dasharray="3.4 2.4"/><path d="M12 8v4l3 2"/></g>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <text x="63" y="41" fill="#24382B" font-size="19" font-weight="650">Temporary conversations</text>
+    <text x="19" y="79" fill="#43564A" font-size="15.5">Optional temporary working history.</text>
+    <text x="19" y="103" fill="#43564A" font-size="15.5">No durable chat, memory or action writes.</text>
+  </g>
+</svg>

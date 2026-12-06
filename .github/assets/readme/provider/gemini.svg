@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="370" height="128" viewBox="0 0 370 128" role="img">
+  <title>Google Gemini</title>
+  <desc>Generative assistance and text embeddings. Native function calling for workspace tools.</desc>
+  <rect x=".5" y=".5" width="369" height="127" rx="13" fill="#F5F8F3" stroke="#B4C5B2"/>
+  <rect x="18" y="17" width="34" height="34" rx="8" fill="#E4EDE1"/>
+  <g transform="translate(25 24) scale(0.8333)" color="#355741" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1.5 6 4 8.5 10 10-6 1.5-8.5 4-10 10-1.5-6-4-8.5-10-10C8 10.5 10.5 8 12 2Z" fill="currentColor" stroke="none"/></g>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <text x="63" y="41" fill="#24382B" font-size="19" font-weight="650">Google Gemini</text>
+    <text x="19" y="79" fill="#43564A" font-size="15.5">Generative assistance and text embeddings.</text>
+    <text x="19" y="103" fill="#43564A" font-size="15.5">Native function calling for workspace tools.</text>
+  </g>
+</svg>

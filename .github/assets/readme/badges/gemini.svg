@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="84" height="28" viewBox="0 0 84 28" role="img">
+  <title>Gemini</title>
+  <rect x=".5" y=".5" width="83" height="27" rx="7" fill="#23352A" stroke="#78917B"/>
+  <g transform="translate(8 6) scale(0.66)" color="#BCD0BA" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1.5 6 4 8.5 10 10-6 1.5-8.5 4-10 10-1.5-6-4-8.5-10-10C8 10.5 10.5 8 12 2Z" fill="currentColor" stroke="none"/></g>
+  <text x="30" y="18.3" font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5" font-weight="650" fill="#F1F6EF">Gemini</text>
+</svg>

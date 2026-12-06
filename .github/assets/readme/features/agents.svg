@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="370" height="128" viewBox="0 0 370 128" role="img">
+  <title>Agentic workflows</title>
+  <desc>Run bounded, multi-step Gemini tools. Review proposed changes before approval.</desc>
+  <rect x=".5" y=".5" width="369" height="127" rx="13" fill="#F5F8F3" stroke="#B4C5B2"/>
+  <rect x="18" y="17" width="34" height="34" rx="8" fill="#E4EDE1"/>
+  <g transform="translate(25 24) scale(0.8333)" color="#355741" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4m-6 4v-4h12v4"/></g>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <text x="63" y="41" fill="#24382B" font-size="19" font-weight="650">Agentic workflows</text>
+    <text x="19" y="79" fill="#43564A" font-size="15.5">Run bounded, multi-step Gemini tools.</text>
+    <text x="19" y="103" fill="#43564A" font-size="15.5">Review proposed changes before approval.</text>
+  </g>
+</svg>
