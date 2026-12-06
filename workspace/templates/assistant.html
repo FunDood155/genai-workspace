@@ -1,0 +1,32 @@
+<div class="chat-history main-scroll" id="history" tabindex="0" aria-label="Conversation history">
+<div class="chat-stream" id="stream">
+{% if not messages %}<section id="chat-empty" class="chat-empty">
+<span class="brand-mark">{{ icon('spark') }}</span>
+<h2>What are you working on?</h2>
+<p>{{ selected.title if selected else 'Global scope' }} · Discuss ideas, plan the next steps, or act on approved changes.</p>
+</section>{% endif %}
+{% for item in messages %}
+<article class="message {{ item.role }}"><small>{{ 'You' if item.role == 'user' else 'Assistant' }}</small>
+<div class="markdown">{{ item.body|markdown if item.role == 'assistant' else item.body }}</div>
+{% if run_links.get(item.id) %}<div class="run-placeholder" data-run="{{ run_links[item.id] }}"></div>{% endif %}</article>
+{% endfor %}
+</div></div>
+<div class="composer-wrap">
+<form id="composer" class="composer" data-thread="{{ thread.id if thread else '' }}"
+      data-project="{{ scope or '' }}" data-archived="{{ 'yes' if thread and thread.archived else 'no' }}"
+      data-ai="{{ 'no' if ai_notice else 'yes' }}">
+<p id="temporary-note" class="help" hidden>Temporary chat stays on this page and sends messages to Gemini. It cannot save memory, actions or traces. Provider requests still count toward limits.</p>
+{% if ai_notice %}<p class="help" id="ai-notice">{{ ai_notice }} <a href="{{ url_for('pages.settings') }}">Settings</a></p>{% endif %}
+{% if thread and thread.archived %}<p class="help" id="archived-notice">Restore this conversation to continue it.</p>{% endif %}
+<label class="visually-hidden" for="message-input">Message</label>
+<textarea id="message-input" name="message" maxlength="12000" rows="3" placeholder="Message GenAI Workspace" required>{{ prefill }}</textarea>
+<div class="composer-actions">
+<fieldset class="mode-picker"><legend class="visually-hidden">Assistant mode</legend>
+{% for m in ['Discuss','Plan','Act'] %}<label><input type="radio" name="mode" value="{{ m|lower }}" {% if (prefill and m == 'Plan') or (not prefill and m == 'Discuss') %}checked{% endif %}><span>{{ m }}</span></label>{% endfor %}
+</fieldset>
+{% if auto_policy == 'low_risk' %}<label class="checkline" id="auto-option" hidden><input name="allow_auto" type="checkbox"> Allow explicit creates this turn</label>{% endif %}
+<button class="primary" id="send-button" {% if ai_notice or thread and thread.archived %}disabled{% endif %}>Send <span aria-hidden="true">↑</span></button>
+</div>
+<p id="chat-feedback" class="help" role="status"></p>
+</form>
+</div>

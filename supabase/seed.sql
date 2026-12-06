@@ -1,0 +1,1 @@
+-- Use Supabase Auth admin to create isolated test users. Synthetic fixtures are in tests/.

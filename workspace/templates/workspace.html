@@ -1,0 +1,167 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import icon, token, scope_options, category_options, task_editor, task_list, project_editor, memory_rows %}
+{% block body %}
+<a class="skip" href="#main">Skip to workspace</a>
+<div class="shell">
+<nav class="rail" aria-label="Primary navigation">
+<a class="brand-mark" href="{{ url_for('pages.today') }}" aria-label="GenAI Workspace home">W</a>
+{% for endpoint,label,glyph in nav %}
+<a class="rail-link {{ 'selected' if page == endpoint }}" href="{{ url_for('pages.' ~ endpoint) }}" aria-label="{{ label }}" title="{{ label }}" {% if page == endpoint %}aria-current="page"{% endif %}>{{ icon(glyph) }}<span>{{ label }}</span></a>
+{% endfor %}
+</nav>
+<aside class="sidebar" id="workspace-sidebar">
+<a class="wordmark" href="{{ url_for('pages.today') }}">GenAI Workspace</a>
+{% if page == 'assistant' %}
+<div class="sidebar-section">
+<label for="chat-scope">Conversation scope</label>
+<form class="stack" method="get" action="{{ url_for('pages.assistant') }}">
+<select id="chat-scope" name="project">{{ scope_options(projects,scope) }}</select>
+<button>Switch scope</button>
+</form>
+</div>
+<div class="sidebar-section"><div class="split"><h2>Conversations</h2>
+<a href="{{ url_for('pages.assistant',project=scope,archived=0 if archived else 1) }}">{{ 'Active' if archived else 'Archived' }}</a></div>
+<form method="post" action="{{ url_for('pages.create_chat') }}">
+{{ token(csrf) }}<input type="hidden" name="project_id" value="{{ scope or '' }}"><button class="full">+ New conversation</button>
+</form>
+{% for chat in threads %}<a class="side-link {{ 'selected' if thread and thread.id == chat.id }}" href="{{ url_for('pages.assistant',chat=chat.id) }}">{{ chat.title }}</a>{% else %}<p class="help">No {{ 'archived' if archived else 'active' }} conversations.</p>{% endfor %}
+</div>
+{% else %}
+<div class="sidebar-section">
+<h2>Workspace</h2>
+<a class="side-link {{ 'selected' if not project and page == 'today' }}" href="{{ url_for('pages.today') }}">Global overview</a>
+<a class="side-link" href="{{ url_for('pages.assistant') }}">Global assistant</a>
+</div>
+<div class="sidebar-section">
+<div class="split"><h2>Projects</h2><a href="{{ url_for('pages.projects') }}">View all</a></div>
+{% for p in projects if p.status != 'archived' %}<a class="side-link {{ 'selected' if scope == p.id }}" href="{{ url_for('pages.project',project_id=p.id) }}">{{ p.title }}</a>{% else %}<p class="help">No projects yet.</p>{% endfor %}
+</div>
+{% endif %}
+<div class="sidebar-account">
+<span title="{{ user.email }}">{{ user.email }}</span>
+<form method="post" action="{{ url_for('pages.logout') }}">{{ token(csrf) }}<button>Sign out</button></form>
+</div>
+</aside>
+<main class="main {{ 'chat-main' if page == 'assistant' }}" id="main" tabindex="-1">
+<header class="page-header">
+<button class="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="false" type="button" aria-label="Toggle workspace sidebar">{{ icon('menu') }}</button>
+<div><span class="eyebrow">{{ project.title if project else selected.title if selected else 'Workspace' }}</span><h1>{{ title }}</h1></div>
+{% if page == 'assistant' %}
+<div class="header-actions"><button type="button" id="temporary-toggle" aria-pressed="false">Temporary chat</button>
+{% if thread %}<details class="header-menu"><summary class="button">Manage chat</summary>
+<form method="post" action="{{ url_for('pages.edit_chat',identity=thread.id) }}" class="stack">
+{{ token(csrf) }}<label>Title<input name="title" required maxlength="140" value="{{ thread.title }}"></label>
+<label class="checkline"><input type="checkbox" name="archived" value="yes" {% if thread.archived %}checked{% endif %}> Archived</label>
+<button>Save changes</button></form></details>{% endif %}
+</div>
+{% endif %}
+</header>
+{% with notices = get_flashed_messages() %}{% if notices %}<div class="notices" role="status">{% for notice in notices %}<p>{{ notice }}</p>{% endfor %}</div>{% endif %}{% endwith %}
+{% if page == 'assistant' %}
+{% include 'assistant.html' %}
+{% else %}
+<div class="main-scroll"><div class="content">
+{% if page == 'today' %}
+<div class="split heading"><p class="help">{{ date.strftime('%A, %d %B %Y') }}</p><a class="button primary" href="{{ url_for('pages.assistant',plan=1) }}">Plan today with AI</a></div>
+<div class="grid three">
+{% for label,count in [('Pending',totals.pending),('Due today',totals.due),('Overdue',totals.overdue)] %}
+<div class="card metric"><span>{{ label }}</span><strong>{{ count }}</strong></div>{% endfor %}
+</div>
+<section class="section"><div class="split"><h2>Upcoming tasks</h2><a href="{{ url_for('pages.tasks') }}">All tasks</a></div>{{ task_list(tasks, none, projects, csrf) }}</section>
+<section class="section"><div class="split"><h2>Active projects</h2><a href="{{ url_for('pages.projects') }}">All projects</a></div>
+<div class="grid two">{% for item in active %}<a class="card project-card" href="{{ url_for('pages.project',project_id=item.id) }}"><strong>{{ item.title }}</strong><progress max="{{ item.total or 1 }}" value="{{ item.done }}" aria-label="Project progress"></progress><small>{{ item.done }} of {{ item.total }} tasks complete</small></a>
+{% else %}<div class="empty">Create a project to track progress.</div>{% endfor %}</div></section>
+{% elif page == 'projects' and project %}
+<nav class="tabs" aria-label="Project sections">
+{% for name in ['overview','tasks','knowledge','decisions','rules'] %}<a href="{{ url_for('pages.project',project_id=project.id,tab=name) }}" {% if tab == name %}aria-current="page"{% endif %}>{{ name|capitalize }}</a>{% endfor %}
+<a class="push" href="{{ url_for('pages.assistant',project=project.id) }}">Project assistant ↗</a></nav>
+{% if tab == 'overview' %}
+<div class="grid two">
+<section class="card"><h2>Progress</h2><p class="help">{{ project.status|capitalize }}{% if project.due %} · Due {{ project.due }}{% endif %}</p>
+<progress value="{{ summary.done }}" max="{{ summary.total or 1 }}" aria-label="Project progress"></progress>
+<p>{{ summary.done }} of {{ summary.total }} tasks complete</p>
+{% if project.description %}<div class="markdown">{{ project.description|markdown }}</div>{% endif %}</section>
+<section class="card"><h2>Edit project</h2>{{ project_editor(project,csrf) }}</section></div>
+{% elif tab == 'tasks' %}<details class="card editor"><summary>New project task</summary>{{ task_editor(none,scope,projects,csrf,'project') }}</details>{{ task_list(project_tasks,scope,projects,csrf,'project') }}
+{% elif tab == 'knowledge' %}<div class="heading"><a href="{{ url_for('pages.knowledge_page',project=scope) }}">Search this project's knowledge</a></div>{% include 'knowledge.html' %}
+{% else %}<div class="split heading"><h2>{{ 'Confirmed decisions' if tab == 'decisions' else 'Rules, workflows and facts' }}</h2><a class="button" href="{{ url_for('pages.memory_page',project=scope) }}">Manage project memory</a></div>{{ memory_rows(memories) }}{% endif %}
+{% elif page == 'projects' %}
+<details class="card editor"><summary>New project</summary>{{ project_editor(none,csrf) }}</details>
+<div class="grid two">
+{% for item in records %}<a class="card project-card" href="{{ url_for('pages.project',project_id=item.id) }}"><span class="split"><strong>{{ item.title }}</strong><span class="chip">{{ item.status|capitalize }}</span></span>
+{% if item.description %}<p>{{ item.description|truncate(115) }}</p>{% endif %}
+<progress max="{{ item.total or 1 }}" value="{{ item.done }}" aria-label="Project progress"></progress><small>{{ item.done }} of {{ item.total }} tasks complete{% if item.due %} · Due {{ item.due }}{% endif %}</small></a>
+{% else %}<div class="empty">No projects yet. Create one to group tasks, knowledge and conversations.</div>{% endfor %}
+</div>
+{% elif page == 'tasks' %}
+<details class="card editor"><summary>New task</summary>{{ task_editor(none,none,projects,csrf) }}</details>
+<form class="filters" method="get">
+<label>Status<select name="status">{% for value in ['any','todo','doing','done'] %}<option {% if status_filter == value %}selected{% endif %} value="{{ value }}">{{ {'any':'All statuses','todo':'To do','doing':'In progress','done':'Done'}[value] }}</option>{% endfor %}</select></label>
+<label>Priority<select name="priority">{% for value in ['any','high','normal','low'] %}<option {% if priority_filter == value %}selected{% endif %} value="{{ value }}">{{ 'All priorities' if value == 'any' else value|capitalize }}</option>{% endfor %}</select></label>
+<label>Scope<select name="project">{{ scope_options(projects,project_filter,true) }}</select></label><button>Filter</button></form>
+{{ task_list(tasks,none,projects,csrf) }}
+{% elif page == 'knowledge_page' %}
+<form class="filters" method="get">
+<label>Scope<select name="project">{{ scope_options(projects,scope) }}</select></label>
+<label class="grow">Search knowledge<input name="q" maxlength="500" value="{{ query }}" placeholder="Search notes, decisions and documents"></label>
+<button>Keyword search</button><button formaction="{{ url_for('pages.knowledge_search') }}" formmethod="post" name="csrf" value="{{ csrf }}">Semantic search</button>
+</form>
+{% if results %}
+<section class="section"><h2>Search results</h2><p class="help">{{ results.mode|capitalize }} retrieval{% if results.fallback %} · {{ results.fallback }}{% endif %}</p>
+<div class="rows">
+{% for item in results.passages %}<details class="row"><summary><strong>{{ item.title }}</strong><small>{{ item.locator }}</small></summary><div class="row-body"><p>{{ item.body }}</p><small>Source {{ item.id }}</small></div></details>{% endfor %}
+{% for item in records.notes + records.decisions if records %}<div class="row link-row"><span><strong>{{ item.title or item.normalized_key }}</strong><small>{{ item.body or item.value }}</small></span><small>{{ item.locator or ('Note' if item.title else 'Decision') }}</small></div>{% endfor %}
+{% if not results.passages and (not records or not records.notes and not records.decisions) %}<div class="empty">No matching evidence in this scope.</div>{% endif %}
+</div></section>{% endif %}
+{% include 'knowledge.html' %}
+{% elif page == 'memory_page' and item %}
+<section class="card"><h2>{{ item.normalized_key|replace('_',' ')|capitalize }}</h2>
+<p class="help">{{ item.category|replace('_',' ')|capitalize }} · {{ 'Project' if item.project_id else 'Global' }}</p>
+<form method="post" class="stack">{{ token(csrf) }}<label>Active value<textarea name="value" required maxlength="800" rows="3">{{ (versions|selectattr('revision','equalto',item.current_revision)|first).value }}</textarea></label>
+<div class="actions"><button class="primary" name="action" value="edit">Save new revision</button><button name="action" value="index">Index active memory</button></div></form>
+<form method="post" class="inline danger-form">{{ token(csrf) }}<input type="hidden" name="revision" value="{{ item.current_revision }}"><button name="action" value="undo">Undo active revision</button></form>
+<form method="post" class="inline danger-form">{{ token(csrf) }}<label class="checkline"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger" name="action" value="delete">Delete memory</button></form>
+<p class="help">Deleting removes all revisions and embeddings. Original conversations remain.</p></section>
+<section class="section"><h2>Version history</h2><div class="rows">{% for revision in versions %}<div class="row link-row"><span><strong>Version {{ revision.revision }} · {{ 'Active' if revision.revision == item.current_revision else 'Historical' }}</strong><small>{{ revision.value }}</small></span><small>{{ revision.created_at.strftime('%Y-%m-%d %H:%M UTC') }} · {{ 'From conversation' if revision.source_message_id else 'Manual' }}</small></div>{% endfor %}</div></section>
+{% elif page == 'memory_page' %}
+<p class="intro">Review the preferences, instructions and project facts you’ve saved. <a href="{{ url_for('pages.settings') }}">Memory settings</a></p>
+<details class="card editor"><summary>Add a memory</summary>
+<form method="post" class="form-grid">
+{{ token(csrf) }}
+<label>Category<select name="category">{{ category_options() }}</select></label>
+<label>Project for project categories<select name="project">{{ scope_options(projects,scope) }}</select></label>
+<label class="wide">Key<input name="key" required maxlength="70" placeholder="e.g. response_style"></label>
+<label class="wide">Value<textarea name="value" rows="3" maxlength="800" required></textarea></label>
+<label class="checkline wide"><input type="checkbox" name="confirm" value="yes" required> I confirm this is current guidance or a confirmed record.</label>
+<div class="wide"><button class="primary">Save memory</button></div></form></details>
+<form class="filters" method="get">
+<label class="grow">Search memories<input name="q" value="{{ query }}" maxlength="140"></label>
+<label>Scope<select name="project"><option value="all" {% if all_scopes %}selected{% endif %}>All scopes</option>{{ scope_options(projects,'all' if all_scopes else scope) }}</select></label>
+<button>Search</button></form>
+{{ memory_rows(rows) }}
+{% elif page == 'settings' %}
+<form method="post" class="stack settings-form">
+{{ token(csrf) }}
+<section class="card"><h2>Profile</h2><div class="form-grid">
+<label>Display name<input name="display_name" value="{{ settings.display_name }}" maxlength="100"></label>
+<label>Timezone<input name="timezone" value="{{ settings.timezone }}" required maxlength="70" placeholder="Asia/Kolkata"></label>
+</div><p class="help">{{ user.email }}</p></section>
+<section class="card"><h2>Gemini and privacy</h2>
+<p class="help">{{ 'AI is enabled on this server.' if ai_server else 'The server AI switch is off.' }} Usage today: {{ usage }} of {{ cap }} provider requests. Resets at midnight UTC.</p>
+<label class="checkline"><input type="checkbox" name="ai_allowed" value="yes" {% if settings.ai_allowed %}checked{% endif %}> Send assistant prompts to Google Gemini</label>
+<label class="checkline"><input type="checkbox" name="share_context" value="yes" {% if settings.share_context %}checked{% endif %}> Allow relevant saved messages, workspace records and embeddings to be processed by Gemini</label>
+<p class="help">Google may use free-tier submissions to improve its products. Use synthetic or nonconfidential data. Temporary chat still sends its messages to Gemini.</p></section>
+<section class="card"><h2>Memory</h2>
+<label class="checkline"><input type="checkbox" name="auto_memory" value="yes" {% if settings.auto_memory %}checked{% endif %}> Automatically save explicit durable preferences and project facts</label>
+<label class="checkline"><input type="checkbox" name="use_memory" value="yes" {% if settings.use_memory %}checked{% endif %}> Use saved memory in assistant context</label>
+<p class="help">Automatic capture is opt-in. Rule changes and conflicting decisions require review. You can undo or delete saved memory.</p></section>
+<section class="card"><h2>Agent permissions</h2>
+<label>Business writes<select name="action_policy"><option value="approval">Always request approval</option><option value="low_risk" {% if settings.action_policy == 'low_risk' %}selected{% endif %}>Allow explicit low-risk creates when enabled for the turn</option></select></label>
+<p class="help">Act mode can propose task and note changes. Approval applies only to the listed changes and expires in 15 minutes.</p></section>
+<div><button class="primary">Save settings</button></div></form>
+{% endif %}
+</div></div>
+{% endif %}
+</main>
+</div>
+{% endblock %}

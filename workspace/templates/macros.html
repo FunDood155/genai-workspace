@@ -1,0 +1,69 @@
+{% macro icon(name) -%}
+<svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+{% if name == 'sun' %}<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/>
+{% elif name == 'spark' %}<path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4L12 2Z"/>
+{% elif name == 'folder' %}<path d="M3 6h7l2 3h9v10H3z"/>
+{% elif name == 'check' %}<rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/>
+{% elif name == 'book' %}<path d="M12 6c-3-2-7-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-2-1-6-1-9 1Zm0 0v14"/>
+{% elif name == 'memory' %}<rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3m-12-3h4"/>
+{% elif name == 'gear' %}<circle cx="12" cy="12" r="3"/><path d="M10 3h4l1 3 3 1 3 3v4l-3 1-1 3-3 3h-4l-1-3-3-1-3-3v-4l3-1 1-3z"/>
+{% else %}<path d="M4 6h16M4 12h16M4 18h16"/>{% endif %}
+</svg>
+{%- endmacro %}
+{% macro token(csrf) -%}<input type="hidden" name="csrf" value="{{ csrf }}">{%- endmacro %}
+{% macro scope_options(projects, scope, include_any=false) -%}
+{% if include_any %}<option value="any" {% if scope == 'any' %}selected{% endif %}>All scopes</option>{% endif %}
+<option value="{{ 'global' if include_any else '' }}" {% if not scope or scope == 'global' %}selected{% endif %}>Global</option>
+{% for p in projects %}<option value="{{ p.id }}" {% if scope|string == p.id|string %}selected{% endif %}>{{ p.title }}{% if p.status == 'archived' %} (archived){% endif %}</option>{% endfor %}
+{%- endmacro %}
+{% macro category_options() -%}
+{% for value in ['personal_information','personal_preference','general_instruction','project_memory','project_instruction','project_decision','project_workflow'] %}
+<option value="{{ value }}">{{ value|replace('_',' ')|capitalize }}</option>
+{% endfor %}
+{%- endmacro %}
+{% macro task_editor(item, scope, projects, csrf, back='') %}
+<form class="form-grid" action="{{ url_for('pages.tasks') }}" method="post">
+{{ token(csrf) }}
+{% if item %}<input type="hidden" name="record_id" value="{{ item.id }}">{% endif %}
+<input type="hidden" name="return" value="{{ back }}">
+<label class="wide">Task title<input name="title" required maxlength="140" value="{{ item.title if item else '' }}"></label>
+<label class="wide">Description<textarea name="description" rows="2" maxlength="5000">{{ item.description if item else '' }}</textarea></label>
+<label>Status<select name="status">{% for value,text in [('todo','To do'),('doing','In progress'),('done','Done')] %}<option value="{{ value }}" {% if item and item.status == value %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+<label>Priority<select name="priority">{% for value in ['normal','low','high'] %}<option value="{{ value }}" {% if item and item.priority == value %}selected{% endif %}>{{ value|capitalize }}</option>{% endfor %}</select></label>
+<label>Due date<input name="due" type="date" value="{{ item.due or '' if item else '' }}"></label>
+{% if back == 'project' %}<input type="hidden" name="project_id" value="{{ scope or '' }}">
+{% else %}<label>Scope<select name="project_id">{{ scope_options(projects,item.project_id if item else scope) }}</select></label>{% endif %}
+<div class="wide actions"><button class="primary">{{ 'Save task' if item else 'Create task' }}</button></div>
+</form>
+{% if item %}<form class="inline danger-form" action="{{ url_for('pages.tasks') }}" method="post">
+{{ token(csrf) }}<input type="hidden" name="action" value="delete"><input type="hidden" name="record_id" value="{{ item.id }}"><input type="hidden" name="project_id" value="{{ item.project_id or '' }}"><input type="hidden" name="return" value="{{ back }}">
+<label class="checkline"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete task</button>
+</form>{% endif %}
+{% endmacro %}
+{% macro task_list(tasks,scope,projects,csrf,back='') %}
+<div class="rows">
+{% for item in tasks %}<details class="row"><summary>
+<span><strong>{{ item.title }}</strong><small>{{ item.project_title or ('Project task' if item.project_id else 'Global') }} · {{ item.priority|capitalize }} priority</small></span>
+<span class="row-meta">{{ item.due or '' }} <span class="chip">{{ {'todo':'To do','doing':'In progress','done':'Done'}[item.status] }}</span></span>
+</summary><div class="row-body">{{ task_editor(item,scope,projects,csrf,back) }}</div></details>
+{% else %}<div class="empty">No tasks match this view.</div>{% endfor %}
+</div>
+{% endmacro %}
+{% macro project_editor(item, csrf) %}
+<form method="post" class="form-grid">
+{{ token(csrf) }}
+<label class="wide">Project name<input name="title" maxlength="140" required value="{{ item.title if item else '' }}"></label>
+<label class="wide">Description<textarea name="description" maxlength="5000" rows="3">{{ item.description if item else '' }}</textarea></label>
+<label>Status<select name="status">{% for state in ['active','paused','completed','archived'] %}<option value="{{ state }}" {% if item and item.status == state %}selected{% endif %}>{{ state|capitalize }}</option>{% endfor %}</select></label>
+<label>Deadline<input name="due" type="date" value="{{ item.due or '' if item else '' }}"></label>
+<div class="wide"><button class="primary">{{ 'Save project' if item else 'Create project' }}</button></div>
+</form>
+{% endmacro %}
+{% macro memory_rows(rows) %}
+<div class="rows">
+{% for item in rows %}<a class="row link-row" href="{{ url_for('pages.memory_detail',identity=item.id) }}">
+<span><strong>{{ item.normalized_key|replace('_',' ')|capitalize }}</strong><small>{{ item.value }}</small></span>
+<span class="row-meta"><span class="chip">{{ item.category|replace('_',' ')|capitalize }}</span><small>{{ 'Project' if item.project_id else 'Global' }} · v{{ item.current_revision }} · {{ item.index_status }}</small></span>
+</a>{% else %}<div class="empty">No matching saved memories.</div>{% endfor %}
+</div>
+{% endmacro %}

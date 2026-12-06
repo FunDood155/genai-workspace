@@ -1,0 +1,7 @@
+{% extends 'base.html' %}
+{% block body %}
+<main class="login"><section class="auth-card">
+<h1>Request unavailable</h1><p class="alert" role="alert">{{ message }}</p>
+<a class="button" href="{{ url_for('pages.today' if user else 'pages.login') }}">Return to workspace</a>
+</section></main>
+{% endblock %}

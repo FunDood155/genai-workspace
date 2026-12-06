@@ -1,1 +1,94 @@
-# genai-workspace
+# GenAI Workspace
+
+GenAI Workspace is the Module 06 capstone foundation for a private, project-aware productivity workspace. Track tasks and deadlines, keep notes and document knowledge, and use a Gemini assistant that can remember durable preferences, help plan work, or propose changes for approval. Projects, tasks, notes, document import and keyword search work with AI disabled.
+
+## Run locally on Windows with Git Bash
+
+Install Git for Windows, Python 3.12, Node.js 22 or later, and Docker Desktop with its WSL 2 engine. Start Docker Desktop. Run the commands in Git Bash from the directory where you keep your projects.
+
+```bash
+git clone --branch feature/module-06-foundation https://github.com/FunDood155/genai-workspace.git
+cd genai-workspace
+py -3.12 -m venv .venv
+source .venv/Scripts/activate
+python -m pip install -r requirements-dev.txt
+python -m pip check
+
+npx --yes supabase@3.5.0 start
+npx --yes supabase@3.5.0 status
+python scripts/provision_backend.py --local
+cp .env.example .env
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+The committed local configuration uses ports **55421** for the API, **55422** for PostgreSQL, **55423** for Studio, and **55424** for the local mail inbox. Startup applies the migration and empty seed. For a brand-new disposable test database, `npx --yes supabase@3.5.0 db reset --local` reapplies migrations and clears that local database. Preserve its contents if you have started making personal records.
+
+Open `.env` in VS Code. Fill these values locally and leave Gemini off for the first run.
+
+| Setting | Local value |
+|---|---|
+| `SUPABASE_URL` | The API URL from Supabase status, normally `http://127.0.0.1:55421` |
+| `SUPABASE_PUBLISHABLE_KEY` | The Publishable key (or legacy anon JWT) reported by the local CLI |
+| `DATABASE_URL` | `postgresql://workspace_backend:YOUR_DB_PASSWORD@127.0.0.1:55422/postgres` |
+| `FLASK_SECRET_KEY` | The random hex string generated above |
+| `COOKIE_SECURE` | `false` for local HTTP |
+| `AI_ENABLED` | `false` for the initial manual smoke test |
+
+Open **Authentication → Users** in [local Studio](http://127.0.0.1:55423). Add a user with a test email and password and enable email confirmation or auto-confirm as offered by Studio. Create a second user for isolation checks. Registration is disabled. An administrator can create users or reset passwords using the Auth admin API on this local stack. For an eventual hosted instance, configure your own Auth mail delivery and recovery redirects before enabling self-service recovery. The foundation uses one-hour access sessions. Sign in again when the session expires.
+
+```bash
+python -m flask --app app run --host 127.0.0.1 --port 5000
+```
+
+Open [GenAI Workspace](http://127.0.0.1:5000). Sign in, create a project and two tasks, complete one task, and check that Overview reports **1 of 2 tasks complete**. Add a note and import a synthetic TXT file. Keyword search works immediately.
+
+### Enable Gemini for synthetic evaluation
+
+In Google AI Studio, verify model access, the free-tier project and its displayed limits. Use a key from that project in `.env`, with no billing enabled. The documented defaults are `gemini-3.5-flash-lite` for generation and `gemini-embedding-001` for text embeddings. Restart Flask with `AI_ENABLED=true` and `GEMINI_API_KEY` set. In Workspace Settings, separately enable Gemini, saved-context sharing, and automatic memory according to what you want to evaluate. Google may use free-tier requests to improve its products.
+
+1. In a global discussion, send `I like apples more than oranges.`. Check for a global personal preference receipt and ask about the preference in a new chat. Correct it with `I now prefer oranges instead of apples.`. Inspect the revision history and try Undo.
+2. Select a project created for synthetic tests. Send `Confirmed: use PostgreSQL.`, then ask a new chat in that project about the decision. A conflicting decision should need review. Global conversations omit project records.
+3. Import synthetic requirements in project Knowledge. Choose **Index with Gemini**, then continue indexing each batch as needed. Search semantically and ask the project assistant for evidence with source IDs and line or page ranges.
+4. In **Plan**, ask for a project dashboard without specifying its audience or location. Look for specific clarification questions and check that the task count stays the same.
+5. In **Act**, ask for tasks based on saved requirements. Inspect the exact proposed batch, approve it once, and verify the tasks. Reject a second proposal and verify no new task was added.
+6. Enable **Temporary chat** and send a preference. Leaving temporary mode clears its browser working history. It sends messages to Gemini and increments usage, while durable conversation, memory, action and trace writes are disabled.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Browser[Browser] --> Flask[Flask workspace]
+    Flask --> Auth[Supabase Auth]
+    Auth -->|Verified account| Flask
+    Flask --> DB[PostgreSQL and pgvector]
+    Flask -->|Consent and quota checks| Gemini[Gemini API]
+    Gemini -->|Native function requests| Flask
+    Flask -->|Exact approval and scoped writes| DB
+```
+
+- Workspaces use a verified Supabase Auth identity and a dedicated `workspace_backend` PostgreSQL login. Flask verifies the Auth access token through `/auth/v1/user`, then supplies that verified subject as transaction-local claims. The backend role has table-specific privileges, is subject to RLS, and never contains admin or service-role credentials. Authenticated Data API callers use their own JWT and have owner-scoped reads. They cannot write through the Data API or access private runs, approval state, policies or quota tables. All cross-record ownership relationships use composite foreign keys. Vector search is a security-invoker RPC.
+- Settings independently control Gemini processing, sharing stored context, using memory, and automatic capture. Automatic memory uses native Gemini calls in the same turn. The server validates verbatim evidence, category and project scope. It stores only the active revision in retrieval, dedupes normalized keys and preserves revision history. Manual indexing can add an embedding to the active revision. Unindexed memory uses structured and text lookup. Deleting a memory removes its revisions and embeddings. Existing chat messages and reviewed action history remain.
+- Project rules and general instructions are loaded in predictable order. Model-written text cannot change executable policy. Project decisions and rules use typed memory records. Reviewed changes appear as proposals until accepted. Temporary chats require no conversation record and can read scoped data only with saved-context consent.
+- Global document search covers global documents. Project document search covers the selected project. Project assistant memory may also include global preferences and instructions. Indexed chunks use the same 768-dimensional version for document and query vectors, normalized for cosine similarity. Retrieval is top four with a default 0.55 cutoff, and keyword fallback is labeled. Imports retain extracted text and locators, with no storage bucket or original file. PDF OCR is outside scope.
+- Native Gemini tool execution is explicit and bounded. Per turn, the server allows six model calls and eight tool requests, and reserves a final generation call when feasible. Quotas count each provider request including embeddings, and use UTC windows. Business mutations require Act mode and an exact approval by default. The optional per-turn low-risk switch requires a matching explicit create request, such as `Create task Review keyboard access`. Policy changes and deletion use the manual UI.
+- Approvals are scoped to the run and user, expire after 15 minutes, and resolve atomically. A per-account database lock serializes AI runs and approval execution. Repeated request IDs return the original run. Successful tool writes and their receipts commit together. An interrupted turn is marked failed on resubmission of the same request ID or through its execution details. Review recorded writes before making a new request. Opaque Gemini signatures are echoed within the short request and are left out of durable traces. The app does not store chain-of-thought.
+- Source, session and quota state assume short-lived Flask instances. There is no durable filesystem dependency. For future Vercel setup, use the Flask entry point and CDN assets under `public/`, set `COOKIE_SECURE=true`, provide a stable `FLASK_SECRET_KEY`, supply the dedicated database login over TLS through a suitable Supabase connection or transaction pooler, and keep the AI switch off until quota and provider eligibility are checked. Hosted Supabase, Vercel deployment, and the capstone demo video are pending separate authorization.
+
+### Run the test suite
+
+The offline cases run with `python -m pytest -q`. Set these additional variables for the isolated integration and browser tests. Use loopback URLs and the keys from the **local** Supabase status output.
+
+```bash
+export M06_TEST_URL=http://127.0.0.1:55421
+export M06_TEST_DB='postgresql://workspace_backend:YOUR_DB_PASSWORD@127.0.0.1:55422/postgres'
+read -rsp "Local publishable key: " M06_TEST_PUBLISHABLE; echo
+export M06_TEST_PUBLISHABLE
+read -rsp "Local legacy service_role JWT: " M06_TEST_ADMIN_KEY; echo
+export M06_TEST_ADMIN_KEY
+python -m playwright install chromium
+python -m pytest -q -s
+```
+
+The admin key is used only by the test harness to create and remove synthetic Auth users. The app uses the publishable key and restricted database login. Integration tests issue actual Auth and PostgREST requests. The assistant and retrieval tests feed deterministic fake provider responses and vectors through the application and real database. See [the evaluation matrix](tests/EVALUATION.md) for the cases and test boundaries.
+
+Official integration references: [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing), [Supabase Local Development](https://supabase.com/docs/guides/local-development), [Supabase RAG permissions](https://supabase.com/docs/guides/ai/rag-with-permissions), [Vercel Python runtime](https://vercel.com/docs/functions/runtimes/python).

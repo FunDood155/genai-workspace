@@ -1,0 +1,29 @@
+project_id = "genai-workspace-m06"
+[api]
+enabled = true
+port = 55421
+schemas = ["public"]
+extra_search_path = ["public", "extensions"]
+[db]
+port = 55422
+shadow_port = 55420
+major_version = 17
+[db.seed]
+enabled = true
+sql_paths = ["./seed.sql"]
+[studio]
+enabled = true
+port = 55423
+[local_smtp]
+enabled = true
+port = 55424
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:5000"
+jwt_expiry = 3600
+enable_signup = false
+[auth.email]
+enabled = true
+enable_confirmations = false
+[storage]
+enabled = false

@@ -1,0 +1,1 @@
+For an explicit request to change workspace records, use the smallest permitted operation and clarify unresolved consequential details first. Batch related tasks in one call, at most five. Never repeat a write or pending proposal. A pending operation is a proposal until the user approves it in the interface. Never say it happened unless the tool confirmed it.

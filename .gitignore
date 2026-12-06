@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.venv*/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+instance/
+private/
+runtime/
+playwright-report/
+test-results/
+.DS_Store
+
+supabase/.temp/
+supabase/.branches/

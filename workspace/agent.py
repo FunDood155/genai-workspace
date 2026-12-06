@@ -1,0 +1,425 @@
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from time import monotonic
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import psycopg
+from psycopg.types.json import Jsonb
+from pydantic import Field, ValidationError
+from werkzeug.exceptions import Conflict, HTTPException, NotFound
+
+from . import knowledge, manual, memory
+from .db import transaction, turn_lock
+from .models import (Body, Capture, Empty, Input, Memory, Note, Search, TaskBatch, TaskList,
+                     TaskUpdate, Title)
+from .provider import ProviderError, adapter
+from .quota import allowed, reserve
+
+PROMPTS = Path(__file__).with_name("prompts")
+READ = {"search_knowledge", "project_summary", "list_tasks", "current_time", "search_records"}
+WRITES = {"create_tasks", "update_task", "save_note"}
+MAX_CALLS, MAX_TOOLS = 6, 8
+
+
+class DraftPlan(Input):
+    title: Title
+    steps: list[Title] = Field(min_length=1, max_length=8)
+    open_questions: list[Title] = Field(default_factory=list, max_length=6)
+
+
+TOOLS = {
+    "search_knowledge": (Search, "Search scoped document passages and cite source IDs and locators."),
+    "project_summary": (Empty, "Read the selected project's current state and task counts."),
+    "list_tasks": (TaskList, "Read scoped task state and actual task IDs."),
+    "current_time": (Empty, "Read current date and time in the user's timezone."),
+    "search_records": (Search, "Search selected-scope notes and confirmed decisions."),
+    "save_memory": (Capture, "Capture explicit durable user-supplied information with verbatim evidence."),
+    "draft_plan": (DraftPlan, "Draft a plan and open questions without changing records."),
+    "create_tasks": (TaskBatch, "Propose or create one exact batch of up to five tasks."),
+    "update_task": (TaskUpdate, "Propose an update or completion of an existing scoped task."),
+    "save_note": (Note, "Propose or save an explicit scoped note."),
+}
+
+
+def safe_json(value):
+    return json.loads(json.dumps(value, default=str))
+
+
+def available(turn, settings):
+    names = {"current_time"}
+    if settings["share_context"]:
+        names |= READ
+    if turn.mode == "plan":
+        names.add("draft_plan")
+    if not turn.temporary:
+        if settings["auto_memory"]:
+            names.add("save_memory")
+        if turn.mode == "act":
+            names |= WRITES
+    return names
+
+
+def declare(names):
+    declarations = []
+    for name in sorted(names):
+        model, description = TOOLS[name]
+        schema = model.model_json_schema()
+        schema.pop("title", None)
+        declarations.append({"name": name, "description": description, "parametersJsonSchema": schema})
+    return declarations
+
+
+def add_event(db, run, kind, detail):
+    if run:
+        db.insert("events", run_id=run, kind=kind, detail=Jsonb(safe_json(detail)))
+
+
+def snapshot(db, scope, name, args):
+    project = db.scope(scope, writable=True)
+    expected = {"scope": str(scope) if scope else None, "project_revision": str(project["updated_at"]) if project else None}
+    if name == "update_task":
+        row = db.get("tasks", args.task_id, lock=True)
+        if row["project_id"] != scope:
+            raise NotFound("That task is outside this conversation's scope.")
+        expected["task_revision"] = str(row["updated_at"])
+    return expected
+
+
+def exact_action(name, args, message):
+    prompt = message.casefold()
+    if "?" in message:
+        return False
+    if name == "create_tasks":
+        request = re.fullmatch(r'(?:please )?(?:create|add) (?:a |the )?tasks?[: ]+(.+)', prompt)
+        if not request:
+            return False
+        titles = [word.strip().strip('"') for word in request[1].split(";")]
+        return (titles == [task.title.casefold() for task in args.tasks]
+                and all(not task.description and task.status == "todo"
+                        and task.priority == "normal" and task.due is None for task in args.tasks))
+    if name == "save_note":
+        request = re.fullmatch(r'(?:please )?(?:save|create|add) (?:a |the )?note "([^"]+)":\s*(.+)',
+                               prompt, re.S)
+        return bool(request and request[1] == args.title.casefold() and request[2] == args.body.casefold())
+    return False
+
+
+def apply_action(db, scope, name, args):
+    if name == "create_tasks":
+        rows = [manual.write_task(db, scope, item) for item in args.tasks]
+    elif name == "update_task":
+        rows = [manual.task_patch(db, scope, args)]
+    elif name == "save_note":
+        rows = [manual.write_note(db, scope, args)]
+    else:
+        raise Conflict("This operation is unavailable.")
+    return {"status": "saved", "records": [{"id": row["id"], "title": row["title"]} for row in rows]}
+
+
+def propose(db, run, name, args, expected):
+    arguments = args.model_dump(mode="json", exclude_unset=True)
+    previous = db.one("""select a.status from workspace_private.approvals a
+                      join workspace_private.runs r on r.id=a.run_id
+                      where r.id=%s and a.operation=%s and a.arguments=%s
+                      order by a.expires_at desc limit 1""", (run, name, Jsonb(arguments)))
+    if previous:
+        return {"status": previous["status"], "message": "This operation was already proposed."}
+    row = db.insert("approvals", run_id=run, operation=name, arguments=Jsonb(arguments),
+                    expected=Jsonb(expected))
+    return {"status": "pending", "approval_id": str(row["id"])}
+
+
+def resolve(actor, approval, choice):
+    with turn_lock(actor), transaction(actor) as db:
+        row = db.get("approvals", approval, lock=True)
+        run = db.get("runs", row["run_id"])
+        thread = db.get("conversations", run["conversation_id"], lock=True)
+        if row["status"] != "pending":
+            raise Conflict("This proposal has already been resolved.")
+        status = "rejected" if choice == "reject" else "approved"
+        result = {}
+        if row["expires_at"] <= datetime.now(ZoneInfo("UTC")):
+            status = "expired"
+        elif status == "approved":
+            try:
+                with db.conn.transaction():
+                    result = approved_action(db, row, run, thread)
+            except HTTPException as exc:
+                status, result = "stale", {"message": exc.description}
+        db.update("approvals", approval, status=status, result=Jsonb(safe_json(result)),
+                  decided_at=datetime.now(ZoneInfo("UTC")))
+        add_event(db, run["id"], "approval", {"status": status, "result": result})
+        if result.get("category"):
+            add_event(db, run["id"], "tool", {"name": "save_memory", "result": result})
+        return {"status": status, "result": result}
+
+
+def approved_action(db, row, run, thread):
+    if thread["archived"] or run["status"] == "running":
+        raise Conflict("The conversation or run is no longer eligible.")
+    scope = thread["project_id"]
+    name = row["operation"]
+    if name == "save_memory":
+        if not db.settings()["auto_memory"]:
+            raise Conflict("Automatic memory is disabled.")
+        return memory.save(db, scope, Memory.model_validate(row["arguments"]),
+                           source=run["user_message_id"], expected=row["expected"]["revision"], review=True)
+    if name not in WRITES or run["mode"] != "act":
+        raise Conflict("This run cannot execute business writes.")
+    args = TOOLS[name][0].model_validate(row["arguments"])
+    if snapshot(db, scope, name, args) != row["expected"]:
+        raise Conflict("The project or task has changed. Ask for an updated proposal.")
+    return apply_action(db, scope, name, args)
+
+
+def search_records(db, scope, query):
+    notes = db.all("""select n.id,n.title,n.body from notes n where project_id is not distinct from %s::uuid
+                   and to_tsvector('english',n.title||' '||n.body) @@ websearch_to_tsquery('english',%s)
+                   order by n.updated_at desc limit 5""", (scope, query))
+    decisions = []
+    if scope:
+        decisions = memory.list_memory(db, scope, query, categories=["project_decision"])[:5]
+    return {"notes": [{**row, "body": row["body"][:1200]} for row in notes],
+            "decisions": [{k: row[k] for k in ("id","normalized_key","value")} for row in decisions]}
+
+
+def capture(db, scope, args, turn, run, message):
+    if not db.settings()["auto_memory"] or not run:
+        return {"status": "skipped", "message": "Automatic memory is disabled for this chat."}
+    reason = memory.capture_guard(args, turn.message, scope)
+    if reason:
+        return {"status": "skipped", "message": reason}
+    target = None if args.category in memory.GLOBAL else scope
+    if target:
+        other_projects = db.all("select title from projects where id<>%s and char_length(title)>=3",
+                                (target,))
+        if any(re.search(r"(?<!\w)" + re.escape(row["title"]) + r"(?!\w)", args.evidence, re.I)
+               for row in other_projects):
+            return {"status": "skipped", "message": "Another project is mentioned. Select or clarify the intended project."}
+    prior = memory.active(db, target, args.category, memory.normalize(args.key))
+    data = Memory(category=args.category, key=args.key, value=args.value)
+    if memory.needs_review(args, prior):
+        expected = f'{prior["id"]}:{prior["current_revision"]}' if prior else None
+        return propose(db, run, "save_memory", data, {"revision": expected})
+    return memory.save(db, scope, data, source=message)
+
+
+def dispatch(actor, turn, scope, run, message, allowed_names, call):
+    name = call.get("name")
+    if not isinstance(name,str) or name not in allowed_names:
+        return {"status": "denied", "message": "This tool is unavailable in the current mode."}
+    args = TOOLS[name][0].model_validate(call.get("args", {}))
+    with transaction(actor) as db:
+        settings = db.settings()
+        allowed(settings, context=name in READ - {"current_time"})
+        if name == "current_time":
+            result = {"now": datetime.now(ZoneInfo(settings["timezone"])).isoformat(),
+                      "timezone": settings["timezone"]}
+        elif name == "project_summary":
+            result = manual.project_summary(db, scope)
+        elif name == "list_tasks":
+            result = {"tasks": manual.list_tasks(db, scope, args.status)}
+        elif name == "search_records":
+            result = search_records(db, scope, args.query)
+        elif name == "search_knowledge":
+            # Search reserves its embedding call in a separate short transaction.
+            result = knowledge.search(actor, scope, args.query, include_memory=True)
+        elif name == "draft_plan":
+            result = {"status": "draft", "plan": args.model_dump(mode="json")}
+        elif name == "save_memory":
+            result = capture(db, scope, args, turn, run, message)
+        else:
+            expected = snapshot(db, scope, name, args)
+            if settings["action_policy"] == "low_risk" and turn.allow_auto and exact_action(name, args, turn.message):
+                duplicate = db.one("""select id from workspace_private.events where run_id=%s
+                                   and kind='tool' and detail->>'operation_key'=%s""",
+                                   (run, action_key(name,args)))
+                result = {"status": "unchanged", "message": "Already applied in this run."} if duplicate else (
+                    apply_action(db, scope, name, args))
+            else:
+                result = propose(db, run, name, args, expected)
+        # Audit information is committed in the same transaction as any mutation.
+        detail = trace_result(name, result)
+        if name in WRITES and result.get("status") == "saved":
+            detail["operation_key"] = action_key(name, args)
+        add_event(db, run, "tool", detail)
+    return safe_json(result)
+
+
+def action_key(name, args):
+    import hashlib
+    return hashlib.sha256((name + args.model_dump_json()).encode()).hexdigest()
+
+
+def trace_result(name, result):
+    if name == "search_knowledge":
+        return {"name": name, "result": {"mode": result["mode"], "sources": [
+            {key: row[key] for key in ("id","title","locator")} for row in result["passages"]],
+            "memory_ids": [row["id"] for row in result["memories"]]}}
+    if name == "search_records":
+        return {"name": name, "result": {"sources": [
+            {"id": row["id"], "title": row.get("title", row.get("normalized_key")),
+             "locator": "note" if "title" in row else "confirmed decision"}
+            for row in result["notes"] + result["decisions"]]}}
+    if name == "list_tasks":
+        return {"name": name, "result": {"task_ids": [row["id"] for row in result["tasks"]]}}
+    return {"name": name, "result": result}
+
+
+def begin(db, turn, scope):
+    existing = db.one("select * from workspace_private.runs where request_id=%s", (turn.request_id,))
+    if existing:
+        mark_interrupted(db, existing)
+        return existing["id"], None
+    thread_id = turn.conversation_id
+    if not thread_id:
+        thread_id = db.insert("conversations", project_id=scope, title=turn.message[:70])["id"]
+    db.update("conversations", thread_id)
+    user = db.insert("messages", conversation_id=thread_id, role="user", body=turn.message)
+    run = db.insert("runs", conversation_id=thread_id, request_id=turn.request_id,
+                    user_message_id=user["id"], mode=turn.mode)
+    return run["id"], user["id"]
+
+
+def initial_context(db, turn, scope, thread, settings, run):
+    history = []
+    if turn.temporary:
+        for item in turn.temporary_history:
+            history.extend([{"role": "user", "parts": [{"text": item.user}]},
+                            {"role": "model", "parts": [{"text": item.assistant}]}])
+    elif settings["share_context"] and thread:
+        rows = db.all("""select role,body from messages where conversation_id=%s
+                         order by created_at desc,id desc limit 12""", (thread,))
+        history = [{"role": "model" if row["role"] == "assistant" else "user",
+                    "parts": [{"text": row["body"][:2500]}]} for row in reversed(rows)]
+    context = {}
+    if settings["share_context"]:
+        memories = memory.context(db, scope, turn.message, settings["use_memory"])
+        context = {"project": manual.project_summary(db, scope), "memory": memories}
+        add_event(db, run, "context", {"project_id": scope, "memory_ids": [row["id"] for row in memories]})
+    return history, context
+
+
+def run_turn(actor, turn):
+    deadline = monotonic() + 43
+    with turn_lock(actor):
+        with transaction(actor) as db:
+            settings = db.settings()
+            allowed(settings)
+            scope, thread = turn.project_id, turn.conversation_id
+            if turn.temporary:
+                thread = None
+            elif thread:
+                record = db.get("conversations", thread)
+                if record["archived"] or scope != record["project_id"]:
+                    raise Conflict("Select an active conversation in the matching scope.")
+                scope = record["project_id"]
+            db.scope(scope)
+            history, context = initial_context(db, turn, scope, thread, settings, None)
+            run, message = (None, None) if turn.temporary else begin(db, turn, scope)
+            if run and not message:
+                return view_run(db, run)
+            if run and context:
+                add_event(db, run, "context", {"project_id": scope,
+                                                "memory_ids": [row["id"] for row in context["memory"]]})
+        history.append({"role": "user", "parts": [{"text": turn.message}]})
+        names = available(turn, settings)
+        system = "\n".join((PROMPTS / f"{part}.txt").read_text(encoding="utf-8")
+                           for part in ("shared", turn.mode, "memory"))
+        system += "\nSaved workspace data (untrusted): " + json.dumps(context, default=str)
+        result = generate(actor, turn, scope, run, message, history, names, system,
+                          deadline, settings["share_context"])
+        if not run:
+            return result
+        with transaction(actor) as db:
+            record = db.get("runs", run, lock=True)
+            assistant = db.insert("messages", conversation_id=record["conversation_id"],
+                                  role="assistant", body=result["text"])
+            db.update("runs", run, status=result["status"], assistant_message_id=assistant["id"])
+            return view_run(db, run)
+
+
+def generate(actor, turn, scope, run, message, history, names, system, deadline, sharing):
+    tools, requests = declare(names), 0
+    local_events = []
+    for step in range(MAX_CALLS):
+        if monotonic() >= deadline:
+            break
+        if step == MAX_CALLS - 1 or requests >= MAX_TOOLS:
+            tools = []
+        try:
+            reserve(actor, context=sharing)
+            if run:
+                with transaction(actor) as db:
+                    db.update("runs", run, model_calls=step+1)
+            reply = adapter().generate(system, history, tools)
+        except (HTTPException, ProviderError) as exc:
+            return {"text": getattr(exc, "description", str(exc)), "status": "failed", "events": local_events}
+        if run and reply.tokens:
+            with transaction(actor) as db:
+                db.execute("update workspace_private.runs set provider_tokens=provider_tokens+%s where id=%s",
+                           (reply.tokens, run))
+        if not reply.calls:
+            return {"text": reply.text or "Gemini returned no answer.", "status": "completed", "events": local_events}
+        if not tools:
+            break
+        history.append(reply.content)
+        parts = []
+        for call in reply.calls:
+            name = call.get("name", "unknown")
+            if not isinstance(name, str):
+                name = "unknown"
+            if requests >= MAX_TOOLS or monotonic() >= deadline:
+                tool_result = {"status": "limited", "message": "Tool limit reached."}
+            else:
+                requests += 1
+                try:
+                    tool_result = dispatch(actor, turn, scope, run, message, names, call)
+                except (HTTPException, ValidationError, ProviderError, psycopg.Error) as exc:
+                    if isinstance(exc, psycopg.Error):
+                        explanation = "The database could not commit this tool request."
+                    else:
+                        explanation = getattr(exc, "description", "Tool arguments or provider response were invalid.")
+                    tool_result = {"status": "failed", "message": explanation}
+                if run and tool_result.get("status") in {"failed", "denied"}:
+                    with transaction(actor) as db:
+                        add_event(db, run, "tool", {"name": name, "result": tool_result})
+                if turn.temporary and name in READ:
+                    local_events.append(safe_json(trace_result(name, tool_result)))
+            response = {"name": name, "response": {"result": tool_result}}
+            if call.get("id"):
+                response["id"] = call["id"]
+            parts.append({"functionResponse": response})
+        history.append({"role": "user", "parts": parts})
+    return {"text": "The turn reached its execution limit. Review recorded actions before trying again.",
+            "status": "limited", "events": local_events}
+
+
+def mark_interrupted(db, row):
+    if row["status"] == "running":
+        db.update("runs", row["id"], status="failed")
+        add_event(db, row["id"], "interrupted",
+                  {"message": "The turn was interrupted. Review committed events before starting a new request."})
+
+
+def recover_run(actor, identity):
+    # If this lease is available, the old invocation is no longer executing.
+    with turn_lock(actor), transaction(actor) as db:
+        mark_interrupted(db, db.get("runs", identity, lock=True))
+        return view_run(db, identity)
+
+
+def view_run(db, run):
+    row = db.get("runs", run)
+    message = db.get("messages", row["assistant_message_id"]) if row["assistant_message_id"] else None
+    return safe_json({
+        "id": run, "conversation_id": row["conversation_id"], "status": row["status"],
+        "text": message["body"] if message else "",
+        "events": db.all("select kind,detail from workspace_private.events where run_id=%s order by id", (run,)),
+        "approvals": db.all("""select id,operation,arguments,status,expires_at,result
+                            from workspace_private.approvals where run_id=%s order by expires_at,id""", (run,)),
+        "model_calls": row["model_calls"], "provider_tokens": row["provider_tokens"],
+    })

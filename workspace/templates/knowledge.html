@@ -1,0 +1,47 @@
+<div class="grid two">
+<section class="card"><h2>New note</h2>
+<form class="stack" method="post" action="{{ url_for('pages.save_note') }}">
+{{ token(csrf) }}<input type="hidden" name="project_id" value="{{ scope or '' }}"><input type="hidden" name="return" value="{{ 'project' if project else '' }}">
+<label>Title<input name="title" maxlength="140" required></label>
+<label>Note<textarea name="body" rows="3" maxlength="12000" required></textarea></label>
+<div><button class="primary">Save note</button></div>
+</form></section>
+<section class="card"><h2>Import document</h2>
+<p class="help">Text-based PDF, TXT or Markdown. Up to 2 MiB and 20 PDF pages. Extracted text is stored privately.</p>
+<form class="stack" method="post" enctype="multipart/form-data" action="{{ url_for('pages.upload') }}">
+{{ token(csrf) }}<input type="hidden" name="project_id" value="{{ scope or '' }}"><input type="hidden" name="return" value="{{ 'project' if project else '' }}">
+<label>File<input type="file" name="file" accept=".pdf,.txt,.md,.markdown" required></label>
+<div><button class="primary">Import file</button></div>
+</form></section>
+</div>
+<section class="section"><h2>Notes</h2>
+<div class="rows">
+{% for note in notes %}<details class="row"><summary><strong>{{ note.title }}</strong></summary>
+<div class="row-body">
+<div class="markdown">{{ note.body|markdown }}</div>
+<form class="stack" method="post" action="{{ url_for('pages.save_note') }}">
+{{ token(csrf) }}<input type="hidden" name="record_id" value="{{ note.id }}"><input type="hidden" name="project_id" value="{{ scope or '' }}"><input type="hidden" name="return" value="{{ 'project' if project else '' }}">
+<label>Title<input name="title" value="{{ note.title }}" required maxlength="140"></label>
+<label>Note<textarea name="body" maxlength="12000" required rows="4">{{ note.body }}</textarea></label>
+<div><button>Save edits</button></div></form>
+<form class="inline danger-form" method="post" action="{{ url_for('pages.save_note') }}">
+{{ token(csrf) }}<input type="hidden" name="record_id" value="{{ note.id }}"><input type="hidden" name="project_id" value="{{ scope or '' }}"><input type="hidden" name="return" value="{{ 'project' if project else '' }}"><input type="hidden" name="action" value="delete">
+<label class="checkline"><input type="checkbox" value="yes" name="confirm" required> Confirm deletion</label><button class="danger">Delete note</button>
+</form></div></details>
+{% else %}<div class="empty">No notes in this scope.</div>{% endfor %}
+</div></section>
+<section class="section"><h2>Documents</h2>
+<div class="rows">
+{% for doc in documents %}<details class="row"><summary><strong>{{ doc.title }}</strong><span class="row-meta">{{ doc.indexed }}/{{ doc.passages }} passages · {{ doc.status }}</span></summary>
+<div class="row-body">
+<form class="inline" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
+{{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}">
+<button name="action" value="{{ 'reset' if doc.status == 'ready' else 'index' }}">
+{{ 'Reindex' if doc.status == 'ready' else 'Continue indexing' if doc.indexed or doc.status == 'failed' else 'Index with Gemini' }}</button>
+</form>
+<form class="inline danger-form" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
+{{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}"><input type="hidden" name="action" value="delete">
+<label class="checkline"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete document</button>
+</form></div></details>
+{% else %}<div class="empty">No documents in this scope.</div>{% endfor %}
+</div></section>

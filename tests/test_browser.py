@@ -1,0 +1,78 @@
+import os
+from threading import Thread
+
+import pytest
+from playwright.sync_api import sync_playwright
+from werkzeug.serving import make_server
+
+from conftest import PASSWORD
+from workspace.db import transaction
+
+
+@pytest.mark.browser
+def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
+    with app.app_context(),transaction(ready) as db:
+        project=db.insert("projects",title="Browser project")["id"]
+        thread=db.insert("conversations",title="Browser conversation",project_id=project)["id"]
+        for number in range(27):
+            db.insert("conversations",title=f"Earlier conversation {number:02d}",project_id=project)
+            db.insert("messages",conversation_id=thread,role="user",body=f"Earlier message {number}")
+    server=make_server("127.0.0.1",0,app,threaded=True)
+    process=Thread(target=server.serve_forever,daemon=True)
+    process.start()
+    base=f"http://127.0.0.1:{server.server_port}"
+    browser_executable=os.getenv("M06_CHROMIUM")
+    try:
+        with sync_playwright() as playwright:
+            browser=playwright.chromium.launch(executable_path=browser_executable,args=["--no-sandbox"])
+            page=browser.new_page(viewport={"width":1440,"height":920})
+            page.set_default_timeout(8000)
+            page.goto(base+"/login")
+            page.get_by_label("Email").fill(accounts[0]["email"])
+            page.get_by_label("Password").fill(PASSWORD)
+            page.get_by_role("button",name="Sign in").click()
+            page.get_by_role("heading",name="Today",exact=True).wait_for()
+            for path,title in [("/projects","Projects"),("/tasks","All tasks"),("/knowledge","Knowledge"),
+                               ("/memory","Memory"),("/settings","Settings")]:
+                page.goto(base+path)
+                page.get_by_role("heading",name=title,level=1,exact=True).wait_for()
+            page.goto(base+f"/projects/{project}?tab=decisions")
+            page.get_by_role("heading",name="Confirmed decisions").wait_for()
+            page.goto(base+f"/assistant?chat={thread}")
+            page.get_by_role("heading",name="Assistant",exact=True).wait_for()
+            heights=page.evaluate("""() => {
+              const history=document.querySelector('#history'), side=document.querySelector('.sidebar');
+              const composer=document.querySelector('#composer');
+              const before=composer.getBoundingClientRect().y;
+              history.scrollTop=0; side.scrollTop=250;
+              return [history.scrollHeight>history.clientHeight,side.scrollHeight>side.clientHeight,
+                      history.scrollTop===0,side.scrollTop>0,before===composer.getBoundingClientRect().y];
+            }""")
+            assert all(heights),heights
+            provider.call("create_tasks",tasks=[{"title":"Browser-approved task"}])
+            provider.answer("Review the proposal. **Ready.** <img src=x onerror=alert(1)>")
+            page.get_by_text("Act",exact=True).click()
+            page.get_by_role("textbox",name="Message",exact=True).fill("Create task Browser-approved task")
+            page.get_by_role("button",name="Send").click()
+            page.get_by_role("button",name="Approve exact changes").click()
+            page.get_by_text("Review task batch · approved").wait_for()
+            assert not page.locator(".message img").count()
+            assert page.locator(".message strong").get_by_text("Ready.").count()==1
+            page.get_by_role("button",name="Temporary chat").click()
+            page.get_by_text("This conversation disappears when you leave.").wait_for()
+            page.get_by_role("button",name="Temporary chat").click()
+            page.set_viewport_size({"width":390,"height":844})
+            page.reload()
+            page.get_by_role("button",name="Toggle workspace sidebar").click()
+            assert page.get_by_role("button",name="Switch scope").is_visible()
+            page.keyboard.press("Escape")
+            assert not page.get_by_role("button",name="Switch scope").is_visible()
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            assert page.get_by_role("button",name="Send").is_visible()
+            page.get_by_role("button",name="Toggle workspace sidebar").click()
+            page.get_by_role("button",name="Sign out").click()
+            page.get_by_role("button",name="Sign in").wait_for()
+            browser.close()
+    finally:
+        server.shutdown()
+        process.join(timeout=5)

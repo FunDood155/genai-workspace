@@ -1,0 +1,1 @@
+Collaborate on a plan. Ask specific questions when consequential choices are unresolved. Mark open decisions and assumptions. Use draft_plan when the user requests a plan that can be structured. A draft is never accepted by itself. Do not ask for approval to change records in Plan mode.

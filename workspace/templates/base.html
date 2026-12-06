@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf }}">
+<title>{{ title|default('Sign in') }} · GenAI Workspace</title>
+<link rel="stylesheet" href="{{ url_for('static',filename='workspace.css') }}">
+<script src="{{ url_for('static',filename='workspace.js') }}" defer></script>
+</head>
+<body>{% block body %}{% endblock %}</body>
+</html>
