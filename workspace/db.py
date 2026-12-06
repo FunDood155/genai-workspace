@@ -1,9 +1,7 @@
 from contextlib import contextmanager
 
-import psycopg
 from flask import current_app
 from psycopg import sql
-from psycopg.rows import dict_row
 from werkzeug.exceptions import Conflict, NotFound
 
 PRIVATE = {"settings", "runs", "events", "approvals", "user_budget", "app_budget"}
@@ -18,28 +16,33 @@ def table(name):
     return sql.Identifier("workspace_private" if name in PRIVATE else "public", name)
 
 
-def connect():
-    return psycopg.connect(current_app.config["DATABASE_URL"], row_factory=dict_row,
-                           connect_timeout=4, prepare_threshold=None)
+@contextmanager
+def checkout(kind="work"):
+    resources = current_app.extensions["workspace_connections"]
+    with resources.database(kind).connection() as conn:
+        yield conn
 
 
 @contextmanager
 def transaction(actor):
-    with connect() as conn:
-        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (str(actor),))
-        conn.execute("select set_config('request.jwt.claims', json_build_object('sub',%s::text)::text,true)",
-                     (str(actor),))
-        conn.execute("set local timezone = 'UTC'")
-        conn.execute("set local statement_timeout = '4s'")
-        conn.execute("set local lock_timeout = '2s'")
-        conn.execute("set local search_path = pg_catalog, public, extensions")
+    with checkout() as conn:
+        conn.execute(
+            """select set_config('request.jwt.claim.sub', %s, true),
+                      set_config('request.jwt.claims', json_build_object('sub',%s::text)::text,true),
+                      set_config('TimeZone','UTC',true),
+                      set_config('statement_timeout','4s',true),
+                      set_config('lock_timeout','2s',true),
+                      set_config('search_path','pg_catalog, public, extensions',true)""",
+            (str(actor), str(actor)),
+        )
         yield Store(conn, actor)
 
 
 @contextmanager
 def turn_lock(actor):
-    # The request holds a connection while generation runs. A closed connection releases the lease.
-    with connect() as conn:
+    # Leases have a separate bounded pool, so all admitted turns can still take work checkouts.
+    # The transaction-scoped lock disappears on commit or rollback before the lease returns.
+    with checkout("lease") as conn:
         acquired = conn.execute("select pg_try_advisory_xact_lock(hashtextextended(%s, 6)) as acquired",
                                 (str(actor),)).fetchone()["acquired"]
         if not acquired:

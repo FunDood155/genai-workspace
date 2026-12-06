@@ -16,7 +16,7 @@ def auth_request(method, path, token=None, payload=None):
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        return httpx.request(method, config["SUPABASE_URL"].rstrip("/") + "/auth/v1/" + path,
+        return current_app.extensions["workspace_connections"].http("auth").request(method, config["SUPABASE_URL"].rstrip("/") + "/auth/v1/" + path,
                              headers=headers, json=payload, timeout=5.0)
     except httpx.RequestError:
         abort(503, "Supabase Auth is unavailable. Try again shortly.")

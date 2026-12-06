@@ -9,9 +9,11 @@ from dotenv import load_dotenv
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, url_for
 from markupsafe import Markup
 from pydantic import ValidationError
+from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests as PoolQueueFull
 from werkzeug.exceptions import HTTPException
 
 from . import auth
+from .connections import init_connections
 from .provider import ProviderError
 
 
@@ -25,7 +27,13 @@ def create_app(overrides=None):
     app = Flask(__name__, static_folder=str(public), static_url_path="/static")
     app.config.update(
         SUPABASE_URL=os.environ.get("SUPABASE_URL", ""), SUPABASE_PUBLISHABLE_KEY=os.environ.get("SUPABASE_PUBLISHABLE_KEY", ""),
-        DATABASE_URL=os.environ.get("DATABASE_URL", ""), COOKIE_SECURE=boolean("COOKIE_SECURE", bool(os.getenv("VERCEL"))),
+        DATABASE_URL=os.environ.get("DATABASE_URL", ""),
+        DB_POOL_SIZE=max(1, min(16, int(os.environ.get("DB_POOL_SIZE", 4)))),
+        DB_LEASE_POOL_SIZE=max(1, min(8, int(os.environ.get("DB_LEASE_POOL_SIZE", 2)))),
+        DB_POOL_TIMEOUT=max(0.1, min(10.0, float(os.environ.get("DB_POOL_TIMEOUT", 3)))),
+        DB_POOL_MAX_IDLE=max(1.0, float(os.environ.get("DB_POOL_MAX_IDLE", 60))),
+        DB_POOL_MAX_LIFETIME=max(1.0, float(os.environ.get("DB_POOL_MAX_LIFETIME", 600))),
+        COOKIE_SECURE=boolean("COOKIE_SECURE", bool(os.getenv("VERCEL"))),
         AI_ENABLED=boolean("AI_ENABLED"), GEMINI_API_KEY=os.environ.get("GEMINI_API_KEY", ""),
         GEMINI_MODEL=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         AI_USER_DAILY_CAP=max(1, int(os.environ.get("AI_USER_DAILY_CAP", 20))),
@@ -40,6 +48,7 @@ def create_app(overrides=None):
     app.config.update(overrides or {})
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+", app.config["GEMINI_MODEL"]):
         raise ValueError("Use a Gemini model ID without a path.")
+    init_connections(app)
     from .views import pages
     app.register_blueprint(pages)
 
@@ -97,6 +106,8 @@ def create_app(overrides=None):
 
     @app.errorhandler(psycopg.Error)
     def database_error(exc):
+        if isinstance(exc, (PoolClosed, PoolTimeout, PoolQueueFull)):
+            return error("Workspace database capacity is busy. Try again shortly.", 503)
         if isinstance(exc, (psycopg.errors.UniqueViolation, psycopg.errors.ForeignKeyViolation,
                             psycopg.errors.LockNotAvailable)):
             return error("A record already exists, changed concurrently or has dependent records.", 409)

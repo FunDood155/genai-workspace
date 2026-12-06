@@ -91,4 +91,14 @@ python -m pytest -q -s
 
 The admin key is used only by the test harness to create and remove synthetic Auth users. The app uses the publishable key and restricted database login. Integration tests issue actual Auth and PostgREST requests. The assistant and retrieval tests feed deterministic fake provider responses and vectors through the application and real database. See [the evaluation matrix](tests/EVALUATION.md) for the cases and test boundaries.
 
+### Performance and connections
+
+The app opens bounded PostgreSQL pools on demand. Defaults allow **four short work checkouts** and **two separate AI lease checkouts per Python process**. A checkout waits up to three seconds before returning a retryable 503; idle connections retire after 60 seconds and physical connections cycle after at most 600 seconds plus active checkout time. The pool starts with zero connections. See the `DB_POOL_*` and `DB_LEASE_POOL_SIZE` variables in [`.env.example`](.env.example). Leave headroom for other database clients and any additional worker processes or warm Vercel instances. The per-process limits do not set a deployment-wide connection cap.
+
+Each work transaction sets the verified account claims, UTC timezone, timeouts and search path in one statement. The separate lease uses a transaction advisory lock across the AI turn. On a transaction-mode proxy this intentionally pins one backend connection for the lifetime of each admitted turn. All ordinary work checkouts are available to those turns, and Gemini calls run outside their work transactions. Prepared statements remain disabled for pooler compatibility.
+
+Supabase Auth and Gemini each reuse an HTTP client. Bearer tokens and API keys are request-specific, upstream cookies are discarded, and protected requests continue to verify with Supabase Auth. Saved execution details are fetched on demand in bounded batches. Approvals and running turns are refreshed when opened.
+
+For the measured results, methodology, and same-region comparison steps, see [performance verification](tests/PERFORMANCE.md).
+
 Official integration references: [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing), [Supabase Local Development](https://supabase.com/docs/guides/local-development), [Supabase RAG permissions](https://supabase.com/docs/guides/ai/rag-with-permissions), [Vercel Python runtime](https://vercel.com/docs/functions/runtimes/python).

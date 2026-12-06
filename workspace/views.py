@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -126,13 +127,17 @@ def project(project_id):
             db.update("projects", project_id, **data.model_dump())
             flash("Project updated.")
             return redirect(url_for("pages.project", project_id=project_id, tab=tab))
-        rows = memory.list_memory(db, project_id, categories=["project_decision"] if tab == "decisions"
-                                  else ["project_instruction","project_workflow","project_memory"])
+        rows = None
+        if tab in {"decisions", "rules"}:
+            categories = ["project_decision"] if tab == "decisions" else [
+                "project_instruction", "project_workflow", "project_memory"]
+            rows = memory.list_memory(db, project_id, categories=categories)
+        summary = manual.project_summary(db, project_id, record) if tab == "overview" else None
         project_tasks = db.all("select * from tasks where project_id=%s order by status='done',due nulls last limit 150",
                                (project_id,)) if tab == "tasks" else []
         notes, documents = resources(db, project_id) if tab == "knowledge" else ([], [])
         return workspace_view(db, "projects", record["title"], project=record, tab=tab, scope=project_id,
-                              summary=manual.project_summary(db, project_id), project_tasks=project_tasks,
+                              summary=summary, project_tasks=project_tasks,
                               notes=notes, documents=documents, memories=rows)
 
 
@@ -142,8 +147,6 @@ def tasks():
         if request.method == "POST":
             scope = uid(request.form.get("project_id"))
             record_id = uid(request.form.get("record_id"))
-            if record_id:
-                db.get("tasks", record_id, lock=True)
             if request.form.get("action") == "delete":
                 if not record_id or request.form.get("confirm") != "yes":
                     abort(400,"Confirm deletion.")
@@ -181,35 +184,36 @@ def knowledge_redirect(scope, back):
                     else url_for("pages.knowledge_page", project=scope))
 
 
+def knowledge_view(db, scope, query, embedding=(None, None)):
+    selected = db.scope(scope)
+    notes, documents = resources(db, scope)
+    records = agent.search_records(db, scope, query) if query else None
+    results = knowledge.search_scoped(db, scope, query, *embedding) if query else None
+    return workspace_view(db, "knowledge_page", "Knowledge", selected=selected, scope=scope,
+                          notes=notes, documents=documents, query=query, results=results, records=records)
+
+
 @pages.get("/knowledge")
 def knowledge_page():
     scope, query = uid(request.args.get("project")), request.args.get("q", "").strip()[:500]
     with actor_db() as db:
-        selected = db.scope(scope)
-        notes, documents = resources(db, scope)
-        records = agent.search_records(db, scope, query) if query else None
-    if query:
-        results = knowledge.search(g.user["id"], scope, query, semantic=False)
-    else:
-        results = None
-    with actor_db() as db:
-        return workspace_view(db, "knowledge_page", "Knowledge", selected=selected, scope=scope,
-                              notes=notes, documents=documents, query=query, results=results, records=records)
+        return knowledge_view(db, scope, query)
 
 
 @pages.post("/knowledge/search")
 def knowledge_search():
     query = request.form.get("q", "").strip()[:500]
     scope = uid(request.form.get("project"))
-    with actor_db() as db:
-        selected = db.scope(scope)
-        notes, documents = resources(db, scope)
-        records = agent.search_records(db, scope, query) if query else None
+    if not query:
+        with actor_db() as db:
+            return knowledge_view(db, scope, query)
+    if scope:
+        with actor_db() as db:
+            db.scope(scope)
     with knowledge.turn_lock(g.user["id"]):
-        results = knowledge.search(g.user["id"], scope, query, semantic=True) if query else None
+        embedding = knowledge.embed_query(g.user["id"], query)
     with actor_db() as db:
-        return workspace_view(db, "knowledge_page", "Knowledge", selected=selected, scope=scope,
-                              notes=notes, documents=documents, query=query, results=results, records=records)
+        return knowledge_view(db, scope, query, embedding)
 
 
 @pages.post("/notes")
@@ -217,8 +221,6 @@ def save_note():
     scope = uid(request.form.get("project_id"))
     identity = uid(request.form.get("record_id"))
     with actor_db() as db:
-        if identity:
-            db.get("notes", identity, lock=True)
         if request.form.get("action") == "delete":
             if not identity or request.form.get("confirm") != "yes":
                 abort(400,"Confirm deletion.")
@@ -346,12 +348,17 @@ def assistant():
         selected = db.scope(scope)
         threads = db.all("""select id,title from conversations where project_id is not distinct from %s::uuid
                          and archived=%s order by updated_at desc limit 75""",(scope,archived))
-        messages = db.all("""select * from (select * from messages where conversation_id=%s
-                           order by created_at desc,id desc limit 100) recent order by created_at,id""",
-                          (identity,)) if thread else []
-        runs = db.all("""select id,assistant_message_id,user_message_id from workspace_private.runs
-                       where conversation_id=%s order by created_at desc limit 100""",(identity,)) if thread else []
-        run_links = {row["assistant_message_id"] or row["user_message_id"]: row["id"] for row in runs}
+        messages = db.all("""with recent_runs as (
+                                select id,coalesce(assistant_message_id,user_message_id) as message_id
+                                from workspace_private.runs where conversation_id=%s
+                                order by created_at desc limit 100
+                           ), recent_messages as (
+                                select * from messages where conversation_id=%s
+                                order by created_at desc,id desc limit 100
+                           )
+                           select m.*,r.id as run_id from recent_messages m
+                           left join recent_runs r on r.message_id=m.id order by m.created_at,m.id""",
+                          (identity, identity)) if thread else []
         settings = db.settings()
         try:
             allowed(settings)
@@ -359,7 +366,7 @@ def assistant():
         except HTTPException as exc:
             ai_notice = exc.description
         return workspace_view(db,"assistant","Assistant",scope=scope,selected=selected,threads=threads,
-                              thread=thread,archived=archived,messages=messages,run_links=run_links,
+                              thread=thread,archived=archived,messages=messages,
                               ai_notice=ai_notice,auto_policy=settings["action_policy"],
                               prefill="Help me plan today. Ask about priorities when needed." if request.args.get("plan") else "")
 
@@ -394,6 +401,28 @@ def turn():
 def run(identity):
     with actor_db() as db:
         return jsonify(agent.view_run(db,identity))
+
+
+@pages.get("/api/conversations/<uuid:identity>/runs")
+def history_runs(identity):
+    requested = request.args.getlist("id")
+    if not 1 <= len(requested) <= 12 or any(not value for value in requested):
+        abort(400, "Request between 1 and 12 saved results.")
+    ids = list(dict.fromkeys(uid(value) for value in requested))
+    with actor_db() as db:
+        db.get("conversations", identity)
+        rows = {UUID(row["id"]): row for row in agent.view_runs(db, ids, conversation=identity)}
+    # The currently clicked run is first. Avoid sending a large history payload.
+    result, remaining = [], 192 * 1024
+    for item in ids:
+        if item not in rows:
+            continue
+        row = rows[item]
+        size = len(json.dumps(row))
+        if size <= remaining or not result:
+            result.append(row)
+            remaining -= size
+    return jsonify(runs=result)
 
 
 @pages.post("/api/approvals/<uuid:identity>")

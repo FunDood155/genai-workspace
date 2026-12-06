@@ -1,11 +1,13 @@
 import os
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
 
 from conftest import PASSWORD
+from workspace.agent import add_event
 from workspace.db import transaction
 
 
@@ -16,7 +18,11 @@ def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
         thread=db.insert("conversations",title="Browser conversation",project_id=project)["id"]
         for number in range(27):
             db.insert("conversations",title=f"Earlier conversation {number:02d}",project_id=project)
-            db.insert("messages",conversation_id=thread,role="user",body=f"Earlier message {number}")
+            item=db.insert("messages",conversation_id=thread,role="user",body=f"Earlier message {number}")
+            if number < 3:
+                run=db.insert("runs",conversation_id=thread,user_message_id=item["id"],request_id=uuid4(),
+                              mode="discuss",status="completed")
+                add_event(db,run["id"],"tool",{"name":"current_time","result":{"status":"saved"}})
     server=make_server("127.0.0.1",0,app,threaded=True)
     process=Thread(target=server.serve_forever,daemon=True)
     process.start()
@@ -40,6 +46,14 @@ def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
             page.get_by_role("heading",name="Confirmed decisions").wait_for()
             page.goto(base+f"/assistant?chat={thread}")
             page.get_by_role("heading",name="Assistant",exact=True).wait_for()
+            history_requests=[]
+            page.on("request",lambda request: history_requests.append(request.url)
+                    if "/api/runs/" in request.url or "/runs?id=" in request.url else None)
+            for number in range(3):
+                older=page.locator(".message").filter(has_text=f"Earlier message {number}").first
+                older.get_by_role("button",name="Show actions and sources").click()
+                older.get_by_text("Execution details").wait_for()
+            assert len(history_requests)==1 and "/runs?id=" in history_requests[0]
             heights=page.evaluate("""() => {
               const history=document.querySelector('#history'), side=document.querySelector('.sidebar');
               const composer=document.querySelector('#composer');

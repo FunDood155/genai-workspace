@@ -222,14 +222,43 @@ function setupAssistant(form) {
     function refresh() { return api("/api/runs/" + encodeURIComponent(data.id)).then((fresh) => showRun(container,fresh,refresh)); }
     showRun(container,data,refresh);
   }
-  for (const placeholder of stream.querySelectorAll("[data-run]")) {
+  const historical = [...stream.querySelectorAll("[data-run]")];
+  const immutableRuns = new Map();
+  const pendingBatches = new Map();
+
+  function fetchHistorical(id) {
+    if (immutableRuns.has(id)) return Promise.resolve(immutableRuns.get(id));
+    const fetchSingle = () => api("/api/runs/" + encodeURIComponent(id));
+    if (!form.dataset.thread) return fetchSingle();
+    if (!pendingBatches.has(id)) {
+      const ids = [id, ...historical.map((node) => node.dataset.run).filter((next) =>
+        next !== id && !immutableRuns.has(next) && !pendingBatches.has(next))].slice(0, 12);
+      const params = new URLSearchParams(ids.map((next) => ["id", next]));
+      const batch = api("/api/conversations/" + encodeURIComponent(form.dataset.thread) + "/runs?" + params)
+        .then(({runs}) => {
+          for (const run of runs) {
+            if (run.status !== "running" && !run.approvals.some((item) => item.status === "pending")) {
+              immutableRuns.set(run.id, run);
+            }
+          }
+          return new Map(runs.map((run) => [run.id, run]));
+        }).finally(() => ids.forEach((next) => pendingBatches.delete(next)));
+      for (const next of ids) pendingBatches.set(next, batch);
+    }
+    return pendingBatches.get(id).then((runs) => runs.get(id) || fetchSingle());
+  }
+
+  for (const placeholder of historical) {
     const load = element("button","Show actions and sources");
     load.type = "button";
     load.addEventListener("click", async () => {
+      load.disabled = true;
       try {
-        renderRun(placeholder, await api("/api/runs/" + encodeURIComponent(placeholder.dataset.run)));
+        renderRun(placeholder, await fetchHistorical(placeholder.dataset.run));
       } catch (error) {
         feedback.textContent = error.message;
+      } finally {
+        load.disabled = false;
       }
     });
     placeholder.append(load);

@@ -30,8 +30,8 @@ def task_patch(db, scope, patch: TaskUpdate):
     return write_task(db, scope, Task.model_validate(current | changes), patch.task_id)
 
 
-def project_summary(db, scope):
-    project = db.scope(scope)
+def project_summary(db, scope, project=None):
+    project = project or db.scope(scope)
     if not project:
         return {"scope": "Global"}
     counts = db.one("""select count(*) as total, count(*) filter(where status='done') as done

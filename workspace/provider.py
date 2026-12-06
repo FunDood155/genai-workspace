@@ -35,7 +35,7 @@ class Gemini:
 
     def request(self, endpoint, payload):
         try:
-            response = httpx.post("https://generativelanguage.googleapis.com/v1beta/models/" + endpoint,
+            response = current_app.extensions["workspace_connections"].http("gemini").post("https://generativelanguage.googleapis.com/v1beta/models/" + endpoint,
                                   headers={"x-goog-api-key": self.key}, json=payload,
                                   timeout=httpx.Timeout(7, connect=3))
             response.raise_for_status()

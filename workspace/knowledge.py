@@ -122,41 +122,48 @@ def index_memory(actor, memory_id):
                        (vector_param(vector), MODEL_VERSION, memory_id, revision))
 
 
+def embed_query(actor, query):
+    try:
+        reserve(actor, context=True)
+        return vector_param(adapter().embed([query], "RETRIEVAL_QUERY")[0]), None
+    except (HTTPException, ProviderError) as exc:
+        return None, getattr(exc, "description", str(exc))
+
+
 def search(actor, scope, query, semantic=True, include_memory=False):
-    vector, passages, fallback = None, [], None
+    if semantic and scope:
+        with transaction(actor) as db:
+            db.scope(scope)
+    embedding = embed_query(actor, query) if semantic else (None, None)
     with transaction(actor) as db:
         db.scope(scope)
-        settings = db.settings()
-    if semantic:
-        try:
-            allowed(settings, context=True)
-            reserve(actor, context=True)
-            vector = vector_param(adapter().embed([query], "RETRIEVAL_QUERY")[0])
-        except (HTTPException, ProviderError) as exc:
-            fallback = getattr(exc, "description", str(exc))
+        return search_scoped(db, scope, query, *embedding, use_memory=include_memory and db.settings()["use_memory"])
+
+
+def search_scoped(db, scope, query, vector=None, fallback=None, use_memory=False):
     cutoff = current_app.config["RAG_MIN_SIMILARITY"]
-    with transaction(actor) as db:
+    passages = []
+    if vector is not None:
+        passages = db.all("select * from public.search_passages(%s,%s::extensions.vector,%s::real)",
+                          (scope, vector, cutoff))
+    mode = "semantic"
+    if not passages:
+        mode = "keyword"
         if vector is not None:
-            passages = db.all("select * from public.search_passages(%s,%s::extensions.vector,%s::real)",
-                              (scope, vector, cutoff))
-        mode = "semantic"
-        if not passages:
-            mode = "keyword"
-            if vector is not None:
-                fallback = "No indexed passage met the semantic cutoff."
-            passages = db.all("""select c.id,d.title,c.locator,c.body,
-                              ts_rank(to_tsvector('english',c.body),websearch_to_tsquery('english',%s)) as score
-                              from chunks c join documents d on d.id=c.document_id and d.owner_id=c.owner_id
-                              where d.project_id is not distinct from %s::uuid
-                              and to_tsvector('english',c.body) @@ websearch_to_tsquery('english',%s)
-                              order by score desc,c.id limit 4""", (query, scope, query))
-        memories = []
-        if include_memory and settings["use_memory"] and vector is not None:
-            memories = db.all("""select m.id,m.category,m.normalized_key,r.value
-                              from memories m join memory_revisions r on r.memory_id=m.id and r.revision=m.current_revision
-                              where (m.project_id is null or m.project_id=%s)
-                              and r.embedding_model=%s
-                              and 1-(r.embedding <=> %s::extensions.vector)>=%s
-                              order by r.embedding <=> %s::extensions.vector,m.id limit 4""",
-                              (scope, MODEL_VERSION, vector, cutoff, vector))
+            fallback = "No indexed passage met the semantic cutoff."
+        passages = db.all("""select c.id,d.title,c.locator,c.body,
+                          ts_rank(to_tsvector('english',c.body),websearch_to_tsquery('english',%s)) as score
+                          from chunks c join documents d on d.id=c.document_id and d.owner_id=c.owner_id
+                          where d.project_id is not distinct from %s::uuid
+                          and to_tsvector('english',c.body) @@ websearch_to_tsquery('english',%s)
+                          order by score desc,c.id limit 4""", (query, scope, query))
+    memories = []
+    if use_memory and vector is not None:
+        memories = db.all("""select m.id,m.category,m.normalized_key,r.value
+                          from memories m join memory_revisions r on r.memory_id=m.id and r.revision=m.current_revision
+                          where (m.project_id is null or m.project_id=%s)
+                          and r.embedding_model=%s
+                          and 1-(r.embedding <=> %s::extensions.vector)>=%s
+                          order by r.embedding <=> %s::extensions.vector,m.id limit 4""",
+                          (scope, MODEL_VERSION, vector, cutoff, vector))
     return {"mode": mode, "fallback": fallback, "passages": passages, "memories": memories}

@@ -95,11 +95,13 @@ def accounts(local_env):
 
 @pytest.fixture
 def app(local_env,provider):
-    return create_app(dict(TESTING=True,DATABASE_URL=local_env["M06_TEST_DB"],
+    application = create_app(dict(TESTING=True,DATABASE_URL=local_env["M06_TEST_DB"],
                            SUPABASE_URL=local_env["M06_TEST_URL"],
                            SUPABASE_PUBLISHABLE_KEY=local_env["M06_TEST_PUBLISHABLE"],COOKIE_SECURE=False,
                            SECRET_KEY="test-only-flash-config",AI_ENABLED=True,PROVIDER_FACTORY=lambda:provider,
                            AI_APP_MINUTE_CAP=10000,AI_APP_DAILY_CAP=100000,AI_USER_DAILY_CAP=200))
+    yield application
+    application.extensions["workspace_connections"].close()
 
 
 def form(client, path, data=None, **kwargs):

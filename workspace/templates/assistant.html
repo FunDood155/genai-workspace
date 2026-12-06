@@ -8,7 +8,7 @@
 {% for item in messages %}
 <article class="message {{ item.role }}"><small>{{ 'You' if item.role == 'user' else 'Assistant' }}</small>
 <div class="markdown">{{ item.body|markdown if item.role == 'assistant' else item.body }}</div>
-{% if run_links.get(item.id) %}<div class="run-placeholder" data-run="{{ run_links[item.id] }}"></div>{% endif %}</article>
+{% if item.run_id %}<div class="run-placeholder" data-run="{{ item.run_id }}"></div>{% endif %}</article>
 {% endfor %}
 </div></div>
 <div class="composer-wrap">

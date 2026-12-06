@@ -186,8 +186,8 @@ def search_records(db, scope, query):
             "decisions": [{k: row[k] for k in ("id","normalized_key","value")} for row in decisions]}
 
 
-def capture(db, scope, args, turn, run, message):
-    if not db.settings()["auto_memory"] or not run:
+def capture(db, scope, args, turn, run, message, settings):
+    if not settings["auto_memory"] or not run:
         return {"status": "skipped", "message": "Automatic memory is disabled for this chat."}
     reason = memory.capture_guard(args, turn.message, scope)
     if reason:
@@ -212,6 +212,8 @@ def dispatch(actor, turn, scope, run, message, allowed_names, call):
     if not isinstance(name,str) or name not in allowed_names:
         return {"status": "denied", "message": "This tool is unavailable in the current mode."}
     args = TOOLS[name][0].model_validate(call.get("args", {}))
+    # Embedding is a provider call. Only the separate turn lease remains checked out.
+    embedding = knowledge.embed_query(actor, args.query) if name == "search_knowledge" else None
     with transaction(actor) as db:
         settings = db.settings()
         allowed(settings, context=name in READ - {"current_time"})
@@ -225,12 +227,12 @@ def dispatch(actor, turn, scope, run, message, allowed_names, call):
         elif name == "search_records":
             result = search_records(db, scope, args.query)
         elif name == "search_knowledge":
-            # Search reserves its embedding call in a separate short transaction.
-            result = knowledge.search(actor, scope, args.query, include_memory=True)
+            result = knowledge.search_scoped(db, scope, args.query, *embedding,
+                                             use_memory=settings["use_memory"])
         elif name == "draft_plan":
             result = {"status": "draft", "plan": args.model_dump(mode="json")}
         elif name == "save_memory":
-            result = capture(db, scope, args, turn, run, message)
+            result = capture(db, scope, args, turn, run, message, settings)
         else:
             expected = snapshot(db, scope, name, args)
             if settings["action_policy"] == "low_risk" and turn.allow_auto and exact_action(name, args, turn.message):
@@ -277,14 +279,15 @@ def begin(db, turn, scope):
     thread_id = turn.conversation_id
     if not thread_id:
         thread_id = db.insert("conversations", project_id=scope, title=turn.message[:70])["id"]
-    db.update("conversations", thread_id)
+    else:
+        db.update("conversations", thread_id)
     user = db.insert("messages", conversation_id=thread_id, role="user", body=turn.message)
     run = db.insert("runs", conversation_id=thread_id, request_id=turn.request_id,
                     user_message_id=user["id"], mode=turn.mode)
     return run["id"], user["id"]
 
 
-def initial_context(db, turn, scope, thread, settings, run):
+def initial_context(db, turn, scope, thread, settings, project):
     history = []
     if turn.temporary:
         for item in turn.temporary_history:
@@ -298,8 +301,7 @@ def initial_context(db, turn, scope, thread, settings, run):
     context = {}
     if settings["share_context"]:
         memories = memory.context(db, scope, turn.message, settings["use_memory"])
-        context = {"project": manual.project_summary(db, scope), "memory": memories}
-        add_event(db, run, "context", {"project_id": scope, "memory_ids": [row["id"] for row in memories]})
+        context = {"project": manual.project_summary(db, scope, project), "memory": memories}
     return history, context
 
 
@@ -317,8 +319,8 @@ def run_turn(actor, turn):
                 if record["archived"] or scope != record["project_id"]:
                     raise Conflict("Select an active conversation in the matching scope.")
                 scope = record["project_id"]
-            db.scope(scope)
-            history, context = initial_context(db, turn, scope, thread, settings, None)
+            project = db.scope(scope)
+            history, context = initial_context(db, turn, scope, thread, settings, project)
             run, message = (None, None) if turn.temporary else begin(db, turn, scope)
             if run and not message:
                 return view_run(db, run)
@@ -330,40 +332,47 @@ def run_turn(actor, turn):
         system = "\n".join((PROMPTS / f"{part}.txt").read_text(encoding="utf-8")
                            for part in ("shared", turn.mode, "memory"))
         system += "\nSaved workspace data (untrusted): " + json.dumps(context, default=str)
-        result = generate(actor, turn, scope, run, message, history, names, system,
-                          deadline, settings["share_context"])
+        result, tokens = generate(actor, turn, scope, run, message, history, names, system,
+                                  deadline, settings["share_context"])
         if not run:
             return result
         with transaction(actor) as db:
-            record = db.get("runs", run, lock=True)
-            assistant = db.insert("messages", conversation_id=record["conversation_id"],
-                                  role="assistant", body=result["text"])
-            db.update("runs", run, status=result["status"], assistant_message_id=assistant["id"])
+            saved = db.one("""with reply as (
+                          insert into messages(owner_id,conversation_id,role,body)
+                          select owner_id,conversation_id,'assistant',%s from workspace_private.runs where id=%s
+                          returning id
+                       )
+                       update workspace_private.runs r
+                       set status=%s, assistant_message_id=reply.id, provider_tokens=provider_tokens+%s
+                       from reply where r.id=%s returning r.id""",
+                           (result["text"], run, result["status"], tokens, run))
+            if not saved:
+                raise NotFound("That record is unavailable.")
             return view_run(db, run)
 
 
 def generate(actor, turn, scope, run, message, history, names, system, deadline, sharing):
     tools, requests = declare(names), 0
-    local_events = []
+    local_events, pending_tokens = [], 0
+    provider = adapter()
     for step in range(MAX_CALLS):
         if monotonic() >= deadline:
             break
         if step == MAX_CALLS - 1 or requests >= MAX_TOOLS:
             tools = []
         try:
-            reserve(actor, context=sharing)
-            if run:
-                with transaction(actor) as db:
-                    db.update("runs", run, model_calls=step+1)
-            reply = adapter().generate(system, history, tools)
+            reserve(actor, context=sharing, run=run, attempt=step+1, tokens=pending_tokens)
+            pending_tokens = 0
+            reply = provider.generate(system, history, tools)
         except (HTTPException, ProviderError) as exc:
-            return {"text": getattr(exc, "description", str(exc)), "status": "failed", "events": local_events}
-        if run and reply.tokens:
-            with transaction(actor) as db:
-                db.execute("update workspace_private.runs set provider_tokens=provider_tokens+%s where id=%s",
-                           (reply.tokens, run))
+            return {"text": getattr(exc, "description", str(exc)), "status": "failed",
+                    "events": local_events}, pending_tokens
+        # Token usage is informational. Quota and the attempt number are committed
+        # before each provider call, even if a request is interrupted after the reply.
+        pending_tokens += reply.tokens
         if not reply.calls:
-            return {"text": reply.text or "Gemini returned no answer.", "status": "completed", "events": local_events}
+            return {"text": reply.text or "Gemini returned no answer.", "status": "completed",
+                    "events": local_events}, pending_tokens
         if not tools:
             break
         history.append(reply.content)
@@ -395,7 +404,7 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
             parts.append({"functionResponse": response})
         history.append({"role": "user", "parts": parts})
     return {"text": "The turn reached its execution limit. Review recorded actions before trying again.",
-            "status": "limited", "events": local_events}
+            "status": "limited", "events": local_events}, pending_tokens
 
 
 def mark_interrupted(db, row):
@@ -412,14 +421,27 @@ def recover_run(actor, identity):
         return view_run(db, identity)
 
 
+def view_runs(db, runs, conversation=None):
+    rows = db.all("""select r.id,r.conversation_id,r.status,r.model_calls,r.provider_tokens,
+                         coalesce(m.body,'') as text,
+                         coalesce((select jsonb_agg(jsonb_build_object('kind',e.kind,'detail',e.detail) order by e.id)
+                                   from workspace_private.events e where e.run_id=r.id),'[]') as events,
+                         coalesce((select jsonb_agg(to_jsonb(a) order by a.expires_at,a.id) from (
+                             select id,operation,arguments,status,expires_at,result
+                             from workspace_private.approvals where run_id=r.id
+                         ) a),'[]') as approvals
+                  from workspace_private.runs r
+                  left join messages m on m.id=r.assistant_message_id and m.owner_id=r.owner_id
+                  where r.id=any(%s::uuid[]) and (%s::uuid is null or r.conversation_id=%s)""",
+                  (runs, conversation, conversation))
+    for row in rows:
+        for approval in row["approvals"]:
+            approval["expires_at"] = datetime.fromisoformat(approval["expires_at"])
+    return safe_json(rows)
+
+
 def view_run(db, run):
-    row = db.get("runs", run)
-    message = db.get("messages", row["assistant_message_id"]) if row["assistant_message_id"] else None
-    return safe_json({
-        "id": run, "conversation_id": row["conversation_id"], "status": row["status"],
-        "text": message["body"] if message else "",
-        "events": db.all("select kind,detail from workspace_private.events where run_id=%s order by id", (run,)),
-        "approvals": db.all("""select id,operation,arguments,status,expires_at,result
-                            from workspace_private.approvals where run_id=%s order by expires_at,id""", (run,)),
-        "model_calls": row["model_calls"], "provider_tokens": row["provider_tokens"],
-    })
+    rows = view_runs(db, [run])
+    if not rows:
+        raise NotFound("That record is unavailable.")
+    return rows[0]
