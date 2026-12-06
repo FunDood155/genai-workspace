@@ -36,11 +36,19 @@ Open `.env` in VS Code. Fill these values locally and leave Gemini off for the f
 
 Open **Authentication → Users** in [local Studio](http://127.0.0.1:55423). Add a user with a test email and password and enable email confirmation or auto-confirm as offered by Studio. Create a second user for isolation checks. Registration is disabled. An administrator can create users or reset passwords using the Auth admin API on this local stack. For an eventual hosted instance, configure your own Auth mail delivery and recovery redirects before enabling self-service recovery. The foundation uses one-hour access sessions. Sign in again when the session expires.
 
+From the repository root with the virtual environment active, start the local server.
+
+```bash
+python app.py
+```
+
+Open [GenAI Workspace](http://127.0.0.1:5000). The local server binds to loopback with debug mode off. Sign in, create a project and two tasks, complete one task, and check that Overview reports **1 of 2 tasks complete**. Add a note and import a synthetic TXT file. Keyword search works immediately.
+
+To start the same app with the Flask CLI, use this command instead.
+
 ```bash
 python -m flask --app app run --host 127.0.0.1 --port 5000
 ```
-
-Open [GenAI Workspace](http://127.0.0.1:5000). Sign in, create a project and two tasks, complete one task, and check that Overview reports **1 of 2 tasks complete**. Add a note and import a synthetic TXT file. Keyword search works immediately.
 
 ### Enable Gemini for synthetic evaluation
 
