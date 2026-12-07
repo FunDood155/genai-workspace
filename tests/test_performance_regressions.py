@@ -24,6 +24,12 @@ def instance(app, **config):
         child.extensions["workspace_connections"].close()
 
 
+def assert_actor_claims(db, actor):
+    claims = db.one("""select current_setting('request.jwt.claim.sub') as sub,
+                              current_setting('request.jwt.claims')::jsonb->>'sub' as json_sub""")
+    assert claims == {"sub": actor, "json_sub": actor}
+
+
 def test_pooled_two_user_identity_and_rollback(app, accounts):
     first, second = [user["id"] for user in accounts]
     with instance(app, DB_POOL_SIZE=1) as child, child.app_context():
@@ -31,7 +37,7 @@ def test_pooled_two_user_identity_and_rollback(app, accounts):
         assert not resources._pools
         with transaction(first) as db:
             db.insert("projects", title="First owner's record")
-            assert str(db.one("select auth.uid() as uid")["uid"]) == first
+            assert_actor_claims(db, first)
             assert db.one("select current_user as role")["role"] == "workspace_backend"
             assert db.one("""select current_setting('TimeZone') zone,current_setting('statement_timeout') statement,
                              current_setting('lock_timeout') lock,current_setting('search_path') path""") == {
@@ -44,7 +50,7 @@ def test_pooled_two_user_identity_and_rollback(app, accounts):
                                   nullif(current_setting('request.jwt.claims',true),'') as claims""").fetchone()
             assert row == {"sub": None, "claims": None}
         with transaction(second) as db:
-            assert str(db.one("select auth.uid() as uid")["uid"]) == second
+            assert_actor_claims(db, second)
             assert db.all("select title from projects") == []
             db.insert("projects", title="Second owner's record")
         with transaction(first) as db:
@@ -72,7 +78,7 @@ def test_checkout_and_lease_capacity_are_independent(app, accounts):
                 workers.submit(competing_actor).result(timeout=3)
                 with turn_lock(second):
                     with transaction(second) as db:
-                        assert str(db.one("select auth.uid() as uid")["uid"]) == second
+                        assert_actor_claims(db, second)
                     with pytest.raises(PoolTimeout), turn_lock(first):
                         pytest.fail("The two lease checkouts are already in use")
             with pytest.raises(ValueError), turn_lock(first):

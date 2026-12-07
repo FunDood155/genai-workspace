@@ -115,7 +115,11 @@ For a fresh hosted database, apply the [foundation migration](../supabase/migrat
 
 For Vercel, use the Flask entry point and CDN assets under `public/`, set `COOKIE_SECURE=true`, provide a stable `FLASK_SECRET_KEY`, and keep AI off until quota and provider eligibility are checked. Keep deployment credentials in the hosting environment.
 
-Before releasing the Groq migration, set the intended environment's `GROQ_API_KEY` privately. Keep the optional embedding key if semantic retrieval is in use. No database migration is needed. To roll back, restore the prior deployment or code and its previous Gemini generation settings (`GEMINI_API_KEY`, `GEMINI_MODEL`, `AI_ENABLED`). Keep the same database. Existing conversations and vectors can be read by the previous application.
+Before releasing the Groq migration, set the intended environment's `GROQ_API_KEY` privately. Keep the optional embedding key if semantic retrieval is in use. Groq routing itself requires no schema changes.
+
+For hosted semantic search, review and apply the [search function migration](../supabase/migrations/20261207184221_bind_search_passages_identity.sql) with the existing function owner after the foundation is present. The migration binds `auth.uid()` at definition time and uses the caller's privileges and RLS at runtime. If the hosted foundation was installed outside migration tracking, apply this file by itself after review.
+
+To roll back the Groq app release, restore the prior deployment or code and its previous Gemini generation settings (`GEMINI_API_KEY`, `GEMINI_MODEL`, `AI_ENABLED`). Keep the same database. Existing conversations and vectors can be read by the previous application.
 
 ### Run the test suite
 

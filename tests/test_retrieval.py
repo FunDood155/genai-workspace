@@ -22,6 +22,15 @@ def corpus(app,ready):
     return project
 
 
+def test_search_passages_is_preparsed_and_security_invoker(app, ready):
+    with app.app_context(), transaction(ready) as db:
+        function = db.one("""select prosqlbody is not null as bound_at_creation,
+                                    not prosecdef as security_invoker
+                             from pg_proc
+                             where oid='public.search_passages(uuid, extensions.vector, real)'::regprocedure""")
+        assert function == {"bound_at_creation": True, "security_invoker": True}
+
+
 def test_ten_question_retrieval_evaluation(app,ready,corpus,provider):
     good,false_matches=0,0
     with app.app_context():
