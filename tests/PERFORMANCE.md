@@ -1,5 +1,7 @@
 # M06-WP-02 performance verification
 
+The results below are historical measurements of the Gemini-generation baseline and its optimization. They predate the Groq migration.
+
 Baseline `4e0b420812be84e49a841618e9b729d23b4d1252` and the optimized branch were measured in separate fresh loopback PostgreSQL 17.12 databases with pgvector, real GoTrue Auth and PostgREST. The same harness ran against both versions on Linux and Python 3.12. The fixtures included one project, ten tasks, and a populated conversation with eight saved runs. The benchmark omits browser rendering. It measures logical requests for eight expansions. A separate Chromium regression exercises actual button clicks.
 
 The harness adds controlled delays of 8 ms per explicit SQL execute, 24 ms per physical PostgreSQL connection and 12 ms per Auth request. Scripted Gemini generation takes 60 ms per call. Each operation uses seven fresh application instances for the cold median and 20 samples for the warm median and nearest-rank p95. Cold samples reuse the already-issued Auth session and start with empty application pools. The baseline benchmark issues individual detail requests. The optimized benchmark issues the batched equivalent.

@@ -114,7 +114,7 @@ def test_auth_reuses_socket_without_sharing_tokens_or_cookies(app):
             assert observed[0][0] == observed[1][0]
             assert [entry[1:] for entry in observed] == [("Bearer synthetic-first", None),
                                                          ("Bearer synthetic-second", None)]
-            assert resources.http("auth") is not resources.http("gemini")
+            assert len({resources.http(service) for service in ("auth", "groq", "gemini")}) == 3
     finally:
         server.shutdown()
         server.server_close()

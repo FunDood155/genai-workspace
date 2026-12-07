@@ -70,6 +70,8 @@ def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
             page.get_by_role("button",name="Send").click()
             page.get_by_role("button",name="Approve exact changes").click()
             page.get_by_text("Review task batch · approved").wait_for()
+            page.get_by_text("Execution details", exact=True).last.click()
+            page.get_by_text(f"Model responded · {provider.requests[-1][3]} · Routine request").wait_for()
             assert not page.locator(".message img").count()
             assert page.locator(".message strong").get_by_text("Ready.").count()==1
             page.get_by_role("button",name="Temporary chat").click()

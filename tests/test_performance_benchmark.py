@@ -86,7 +86,7 @@ def test_performance_benchmark(local_env, accounts, monkeypatch):
     class TimedProvider(ScriptedProvider):
         def generate(self, *args):
             call = super().generate
-            return observe("gemini", lambda: call(*args), model_rtt)
+            return observe("generation", lambda: call(*args), model_rtt)
 
     provider = TimedProvider()
 
@@ -147,10 +147,10 @@ def test_performance_benchmark(local_env, accounts, monkeypatch):
         assert response.status_code == 200
 
     columns = ("wall_ms", "auth", "auth_ms", "physical", "physical_ms", "checkouts", "checkouts_ms",
-               "transactions", "leases", "sql", "setup", "sql_ms", "gemini", "gemini_ms", "history_requests")
+               "transactions", "leases", "sql", "setup", "sql_ms", "generation", "generation_ms", "history_requests")
     baseline = "checkout" not in vars(db)
     print(f"\nArtificial delay: {db_rtt*1000:g} ms/execute, {connect_rtt*1000:g} ms/connect, "
-          f"{auth_rtt*1000:g} ms/Auth, {model_rtt*1000:g} ms/fake Gemini. No WAN, TLS or browser rendering.")
+          f"{auth_rtt*1000:g} ms/Auth, {model_rtt*1000:g} ms/fake generation. No WAN, TLS or browser rendering.")
     print("temperature,operation,samples,p95_wall_ms," + ",".join(columns))
     for name in ("navigation", "manual_task_redirect", "conversation", "history_8_expansions", "one_call_turn", "tool_turn"):
         for temperature, samples in (("cold", 7), ("warm", 20)):

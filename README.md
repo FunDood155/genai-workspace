@@ -8,7 +8,7 @@
 <p align="center">
   <img src=".github/assets/readme/badges/python.svg" height="28" alt="Python 3.12">
   <img src=".github/assets/readme/badges/flask.svg" height="28" alt="Flask">
-  <img src=".github/assets/readme/badges/gemini.svg" height="28" alt="Gemini">
+  <img src=".github/assets/readme/badges/groq.svg" height="28" alt="Groq">
   <img src=".github/assets/readme/badges/supabase.svg" height="28" alt="Supabase">
   <img src=".github/assets/readme/badges/vercel.svg" height="28" alt="Vercel deployment target">
 </p>
@@ -18,12 +18,12 @@
 
 GenAI Workspace brings projects, tasks, notes, documents and a context-aware AI assistant into one place. It is designed to help you remember what matters, plan your work and act on your knowledge. Core workspace features remain usable with AI disabled.
 
-<h2 align="center">Powered by Gemini</h2>
+<h2 align="center">Powered by Groq</h2>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/provider/gemini-dark.svg">
-    <img src=".github/assets/readme/provider/gemini.svg" width="370" alt="Google Gemini. Generative assistance, text embeddings and native function calling.">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/provider/groq-dark.svg">
+    <img src=".github/assets/readme/provider/groq.svg" width="370" alt="GroqCloud. Automatic model routing and native function calling.">
   </picture>
 </p>
 
@@ -52,7 +52,7 @@ GenAI Workspace brings projects, tasks, notes, documents and a context-aware AI 
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/features/agents-dark.svg">
-    <img src=".github/assets/readme/features/agents.svg" width="370" alt="Agentic workflows. Run bounded, multi-step Gemini tools. Review proposed changes before approval.">
+    <img src=".github/assets/readme/features/agents.svg" width="370" alt="Agentic workflows. Run bounded, multi-step workspace tools. Review proposed changes before approval.">
   </picture><br>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/features/notes-dark.svg">
@@ -79,7 +79,7 @@ GenAI Workspace brings projects, tasks, notes, documents and a context-aware AI 
   </picture><br>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/stack/data-dark.svg">
-    <img src=".github/assets/readme/stack/data.svg" width="370" alt="Data &amp; retrieval. Supabase Auth, PostgreSQL, pgvector, and Gemini embeddings.">
+    <img src=".github/assets/readme/stack/data.svg" width="370" alt="Data &amp; retrieval. Supabase Auth, PostgreSQL, pgvector, and optional Gemini embeddings.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/stack/deployment-dark.svg">
@@ -116,13 +116,17 @@ GenAI Workspace brings projects, tasks, notes, documents and a context-aware AI 
   </picture>
 </p>
 
-<sub>Temporary chats still send prompts to Gemini when enabled and count toward usage. Existing saved records are not deleted by temporary mode.</sub>
+<sub>Temporary chats still send prompts to Groq when enabled and count toward usage. Existing saved records are not deleted by temporary mode.</sub>
+
+## Assistant models
+
+Plan mode and complex or ambiguous requests use `openai/gpt-oss-120b`. Routine requests are distributed between `openai/gpt-oss-20b` and `qwen/qwen3.8-27b` (Preview). See **Execution details** for the model that responded. The [setup guide](docs/LOCAL_SETUP.md#enable-the-assistant-and-optional-embeddings) covers model access and keyword fallback.
 
 ## Run locally
 
 1. Use Python 3.12 and clone the repository. Create a virtual environment and install `requirements.txt`.
 2. Follow the [setup guide](docs/LOCAL_SETUP.md) to start an isolated Supabase stack or apply the [foundation migration](supabase/migrations/20261206000100_foundation.sql) to a fresh hosted database. Configure the restricted `workspace_backend` login and create an Auth user.
-3. Copy [`.env.example`](.env.example) to `.env` and supply the Supabase URL, publishable key, restricted database connection, and a random Flask secret. Keep `.env` private. Set `COOKIE_SECURE=false` for local HTTP. For AI features, configure a Gemini key and enable AI in both the environment and the workspace settings.
+3. Copy [`.env.example`](.env.example) to `.env` and supply the Supabase URL, publishable key, restricted database connection, and a random Flask secret. Keep `.env` private. Set `COOKIE_SECURE=false` for local HTTP. For the assistant, set `GROQ_API_KEY` and enable AI in both the environment and Workspace Settings. Set the optional `GEMINI_API_KEY` to enable semantic search and indexing. Keyword search works without it.
 4. Start the app from the repository root.
 
 ```bash

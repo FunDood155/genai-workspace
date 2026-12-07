@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from uuid import UUID
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -13,9 +13,10 @@ from werkzeug.exceptions import Conflict, HTTPException, NotFound
 
 from . import knowledge, manual, memory
 from .db import transaction, turn_lock
+from .model_router import route_turn
 from .models import (Body, Capture, Empty, Input, Memory, Note, Search, TaskBatch, TaskList,
                      TaskUpdate, Title)
-from .provider import ProviderError, adapter
+from .provider import ModelUnavailable, ProviderError, generation_adapter
 from .quota import allowed, reserve
 
 PROMPTS = Path(__file__).with_name("prompts")
@@ -68,7 +69,7 @@ def declare(names):
         model, description = TOOLS[name]
         schema = model.model_json_schema()
         schema.pop("title", None)
-        declarations.append({"name": name, "description": description, "parametersJsonSchema": schema})
+        declarations.append({"name": name, "description": description, "parameters": schema})
     return declarations
 
 
@@ -258,7 +259,7 @@ def action_key(name, args):
 
 def trace_result(name, result):
     if name == "search_knowledge":
-        return {"name": name, "result": {"mode": result["mode"], "sources": [
+        return {"name": name, "result": {"mode": result["mode"], "fallback": result["fallback"], "sources": [
             {key: row[key] for key in ("id","title","locator")} for row in result["passages"]],
             "memory_ids": [row["id"] for row in result["memories"]]}}
     if name == "search_records":
@@ -291,13 +292,12 @@ def initial_context(db, turn, scope, thread, settings, project):
     history = []
     if turn.temporary:
         for item in turn.temporary_history:
-            history.extend([{"role": "user", "parts": [{"text": item.user}]},
-                            {"role": "model", "parts": [{"text": item.assistant}]}])
+            history.extend([{"role": "user", "content": item.user},
+                            {"role": "assistant", "content": item.assistant}])
     elif settings["share_context"] and thread:
         rows = db.all("""select role,body from messages where conversation_id=%s
                          order by created_at desc,id desc limit 12""", (thread,))
-        history = [{"role": "model" if row["role"] == "assistant" else "user",
-                    "parts": [{"text": row["body"][:2500]}]} for row in reversed(rows)]
+        history = [{"role": row["role"], "content": row["body"][:2500]} for row in reversed(rows)]
     context = {}
     if settings["share_context"]:
         memories = memory.context(db, scope, turn.message, settings["use_memory"])
@@ -327,13 +327,16 @@ def run_turn(actor, turn):
             if run and context:
                 add_event(db, run, "context", {"project_id": scope,
                                                 "memory_ids": [row["id"] for row in context["memory"]]})
-        history.append({"role": "user", "parts": [{"text": turn.message}]})
+        history.append({"role": "user", "content": turn.message})
         names = available(turn, settings)
         system = "\n".join((PROMPTS / f"{part}.txt").read_text(encoding="utf-8")
                            for part in ("shared", turn.mode, "memory"))
-        system += "\nSaved workspace data (untrusted): " + json.dumps(context, default=str)
+        saved_context = json.dumps(context, default=str)
+        system += "\nSaved workspace data (untrusted): " + saved_context
+        context_size = len(saved_context) + sum(len(item["content"]) for item in history[:-1])
+        route = route_turn(turn.mode, turn.message, run or uuid4(), context_size)
         result, tokens = generate(actor, turn, scope, run, message, history, names, system,
-                                  deadline, settings["share_context"])
+                                  deadline, settings["share_context"], route)
         if not run:
             return result
         with transaction(actor) as db:
@@ -348,46 +351,82 @@ def run_turn(actor, turn):
                            (result["text"], run, result["status"], tokens, run))
             if not saved:
                 raise NotFound("That record is unavailable.")
+            for event in result["events"]:
+                add_event(db, run, event["kind"], event["detail"])
             return view_run(db, run)
 
 
-def generate(actor, turn, scope, run, message, history, names, system, deadline, sharing):
+def tool_arguments(raw):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate argument keys")
+        return result
+
+    args = json.loads(raw, object_pairs_hook=unique_object)
+    # Reject non-finite values (including numeric overflow) and non-object arguments.
+    json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if not isinstance(args, dict):
+        raise ValueError("Expected an argument object")
+    return args
+
+
+def generate(actor, turn, scope, run, message, history, names, system, deadline, sharing, route):
     tools, requests = declare(names), 0
     local_events, pending_tokens = [], 0
-    provider = adapter()
+    model, reason = route.model, route.reason
+    received = None
+    provider = generation_adapter()
+
+    def finish(text, status):
+        if received:
+            local_events.append({"kind": "model_response", "detail": received})
+        return {"text": text, "status": status, "events": local_events}, pending_tokens
+
     for step in range(MAX_CALLS):
         if monotonic() >= deadline:
             break
         if step == MAX_CALLS - 1 or requests >= MAX_TOOLS:
             tools = []
+        attempt = {"model": model, "reason": reason, "attempt": step + 1}
         try:
-            reserve(actor, context=sharing, run=run, attempt=step+1, tokens=pending_tokens)
+            reserve(actor, context=sharing, run=run, attempt=step + 1, tokens=pending_tokens, route=attempt)
             pending_tokens = 0
-            reply = provider.generate(system, history, tools)
-        except (HTTPException, ProviderError) as exc:
-            return {"text": getattr(exc, "description", str(exc)), "status": "failed",
-                    "events": local_events}, pending_tokens
-        # Token usage is informational. Quota and the attempt number are committed
-        # before each provider call, even if a request is interrupted after the reply.
+        except HTTPException as exc:
+            return finish(exc.description, "failed")
+        if not run:
+            local_events.append({"kind": "model_attempt", "detail": attempt})
+        try:
+            reply = provider.generate(system, history, tools, model, max(0.1, min(7, deadline - monotonic())))
+        except ProviderError as exc:
+            pending_tokens += exc.tokens
+            if step == 0 and isinstance(exc, ModelUnavailable) and route.alternate and monotonic() < deadline:
+                model, reason = route.alternate, "First routine model unavailable"
+                continue
+            recovery = " Review execution details before retrying." if requests and run else ""
+            return finish(str(exc) + recovery, "failed")
+
+        # The reservation commits before each upstream call. Token counts are informational.
         pending_tokens += reply.tokens
+        received = attempt
         if not reply.calls:
-            return {"text": reply.text or "Gemini returned no answer.", "status": "completed",
-                    "events": local_events}, pending_tokens
+            if not reply.text:
+                return finish("Groq returned no usable answer. Try rephrasing.", "failed")
+            return finish(reply.text, "completed")
         if not tools:
             break
-        history.append(reply.content)
-        parts = []
+        history.append(reply.message)
         for call in reply.calls:
-            name = call.get("name", "unknown")
-            if not isinstance(name, str):
-                name = "unknown"
+            name = call["function"]["name"]
             if requests >= MAX_TOOLS or monotonic() >= deadline:
                 tool_result = {"status": "limited", "message": "Tool limit reached."}
             else:
                 requests += 1
                 try:
-                    tool_result = dispatch(actor, turn, scope, run, message, names, call)
-                except (HTTPException, ValidationError, ProviderError, psycopg.Error) as exc:
+                    args = tool_arguments(call["function"]["arguments"])
+                    tool_result = dispatch(actor, turn, scope, run, message, names,
+                                           {"name": name, "args": args})
+                except (HTTPException, ValidationError, ProviderError, psycopg.Error, ValueError, RecursionError) as exc:
                     if isinstance(exc, psycopg.Error):
                         explanation = "The database could not commit this tool request."
                     else:
@@ -395,16 +434,13 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
                     tool_result = {"status": "failed", "message": explanation}
                 if run and tool_result.get("status") in {"failed", "denied"}:
                     with transaction(actor) as db:
-                        add_event(db, run, "tool", {"name": name, "result": tool_result})
-                if turn.temporary and name in READ:
+                        add_event(db, run, "tool", {"name": name if name in TOOLS else "unknown",
+                                                    "result": tool_result})
+                if turn.temporary and name in READ and "status" not in tool_result:
                     local_events.append(safe_json(trace_result(name, tool_result)))
-            response = {"name": name, "response": {"result": tool_result}}
-            if call.get("id"):
-                response["id"] = call["id"]
-            parts.append({"functionResponse": response})
-        history.append({"role": "user", "parts": parts})
-    return {"text": "The turn reached its execution limit. Review recorded actions before trying again.",
-            "status": "limited", "events": local_events}, pending_tokens
+            history.append({"role": "tool", "tool_call_id": call["id"], "name": name,
+                            "content": json.dumps({"result": tool_result})})
+    return finish("The turn reached its execution limit. Review recorded actions before trying again.", "limited")
 
 
 def mark_interrupted(db, row):

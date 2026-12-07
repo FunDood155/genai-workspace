@@ -146,11 +146,11 @@
 <label>Display name<input name="display_name" value="{{ settings.display_name }}" maxlength="100"></label>
 <label>Timezone<input name="timezone" value="{{ settings.timezone }}" required maxlength="70" placeholder="Asia/Kolkata"></label>
 </div><p class="help">{{ user.email }}</p></section>
-<section class="card"><h2>Gemini and privacy</h2>
-<p class="help">{{ 'AI is enabled on this server.' if ai_server else 'The server AI switch is off.' }} Usage today: {{ usage }} of {{ cap }} provider requests. Resets at midnight UTC.</p>
-<label class="checkline"><input type="checkbox" name="ai_allowed" value="yes" {% if settings.ai_allowed %}checked{% endif %}> Send assistant prompts to Google Gemini</label>
-<label class="checkline"><input type="checkbox" name="share_context" value="yes" {% if settings.share_context %}checked{% endif %}> Allow relevant saved messages, workspace records and embeddings to be processed by Gemini</label>
-<p class="help">Google may use free-tier submissions to improve its products. Use synthetic or nonconfidential data. Temporary chat still sends its messages to Gemini.</p></section>
+<section class="card"><h2>AI and privacy</h2>
+<p class="help">{{ 'The Groq assistant is available.' if ai_server else 'The Groq assistant is unavailable. Check the server AI switch and key.' }} Usage today: {{ usage }} of {{ cap }} provider requests. Resets at midnight UTC.</p>
+<label class="checkline"><input type="checkbox" name="ai_allowed" value="yes" {% if settings.ai_allowed %}checked{% endif %}> Allow AI processing for the Groq assistant and optional Gemini embeddings</label>
+<label class="checkline"><input type="checkbox" name="share_context" value="yes" {% if settings.share_context %}checked{% endif %}> Allow Groq to use relevant saved messages and records, and Gemini to process text for embeddings when configured</label>
+<p class="help">Temporary chat still sends messages to Groq. Google may use free-tier embedding submissions to improve its products.</p></section>
 <section class="card"><h2>Memory</h2>
 <label class="checkline"><input type="checkbox" name="auto_memory" value="yes" {% if settings.auto_memory %}checked{% endif %}> Automatically save explicit durable preferences and project facts</label>
 <label class="checkline"><input type="checkbox" name="use_memory" value="yes" {% if settings.use_memory %}checked{% endif %}> Use saved memory in assistant context</label>

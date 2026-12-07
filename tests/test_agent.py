@@ -209,9 +209,9 @@ def test_expired_approval_and_eight_tool_requests(app,signed,ready,provider):
     assert response.json["status"]=="expired"
     with app.app_context(),transaction(ready) as db:
         assert count(db,"notes")==0
-    provider.replies.append(Reply({"role":"model","parts":[
-        {"functionCall":{"name":"current_time","args":{},"id":str(i)}} for i in range(10)
-    ]}))
+    from conftest import tool_call
+    provider.replies.append(Reply(tokens=18, calls=[tool_call("current_time", {}) for _ in range(10)]))
     ran=send(client,"Tell me the time")
     tool_events=[x for x in ran.json["events"] if x["kind"]=="tool"]
     assert len(tool_events)==8 and not provider.requests[-1][2]
+    assert len({request[3] for request in provider.requests[-2:]}) == 1

@@ -1,5 +1,4 @@
 import os
-import re
 from pathlib import Path
 
 import markdown
@@ -34,8 +33,8 @@ def create_app(overrides=None):
         DB_POOL_MAX_IDLE=max(1.0, float(os.environ.get("DB_POOL_MAX_IDLE", 60))),
         DB_POOL_MAX_LIFETIME=max(1.0, float(os.environ.get("DB_POOL_MAX_LIFETIME", 600))),
         COOKIE_SECURE=boolean("COOKIE_SECURE", bool(os.getenv("VERCEL"))),
-        AI_ENABLED=boolean("AI_ENABLED"), GEMINI_API_KEY=os.environ.get("GEMINI_API_KEY", ""),
-        GEMINI_MODEL=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        AI_ENABLED=boolean("AI_ENABLED"), GROQ_API_KEY=os.environ.get("GROQ_API_KEY", "").strip(),
+        GEMINI_API_KEY=os.environ.get("GEMINI_API_KEY", "").strip(),
         AI_USER_DAILY_CAP=max(1, int(os.environ.get("AI_USER_DAILY_CAP", 20))),
         AI_APP_DAILY_CAP=max(1, int(os.environ.get("AI_APP_DAILY_CAP", 60))),
         AI_APP_MINUTE_CAP=max(1, int(os.environ.get("AI_APP_MINUTE_CAP", 8))),
@@ -46,8 +45,6 @@ def create_app(overrides=None):
         MAX_CONTENT_LENGTH=2 * 1024 * 1024 + 32768, MAX_FORM_PARTS=30, MAX_FORM_MEMORY_SIZE=65536,
     )
     app.config.update(overrides or {})
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", app.config["GEMINI_MODEL"]):
-        raise ValueError("Use a Gemini model ID without a path.")
     init_connections(app)
     from .views import pages
     app.register_blueprint(pages)

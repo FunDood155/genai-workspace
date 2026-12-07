@@ -1,6 +1,6 @@
 # GenAI Workspace local setup
 
-GenAI Workspace is the Module 06 capstone foundation for a private, project-aware productivity workspace. Track tasks and deadlines, keep notes and document knowledge, and use a Gemini assistant that can remember durable preferences, help plan work, or propose changes for approval. Projects, tasks, notes, document import and keyword search work with AI disabled.
+GenAI Workspace is the Module 06 capstone foundation for a private, project-aware productivity workspace. Track tasks and deadlines, keep notes and document knowledge, and use a Groq assistant that can remember durable preferences, help plan work, or propose changes for approval. Projects, tasks, notes, document import and keyword search work with AI disabled.
 
 ## Run locally on Windows with Git Bash
 
@@ -28,7 +28,7 @@ python -c "import secrets; print(secrets.token_hex(32))"
 
 Use this Docker-backed stack for local development and disposable tests. The committed local configuration uses ports **55421** for the API, **55422** for PostgreSQL, **55423** for Studio, and **55424** for the local mail inbox. Startup applies the migration and empty seed. For a brand-new disposable test database, `npx --yes supabase@3.5.0 db reset --local` reapplies migrations and clears that local database. Preserve its contents if you have started making personal records.
 
-Open `.env` in VS Code. Fill these values locally and leave Gemini off for the first run.
+Open `.env` in VS Code. Fill these values locally and leave AI off for the first run.
 
 | Setting | Local value |
 |---|---|
@@ -55,16 +55,37 @@ To start the same app with the Flask CLI, use this command instead.
 python -m flask --app app run --host 127.0.0.1 --port 5000
 ```
 
-### Enable Gemini for synthetic evaluation
+### Enable the assistant and optional embeddings
 
-In Google AI Studio, verify model access, the free-tier project and its displayed limits. Use a key from that project in `.env`, with no billing enabled. The documented defaults are `gemini-3.5-flash-lite` for generation and `gemini-embedding-001` for text embeddings. Restart Flask with `AI_ENABLED=true` and `GEMINI_API_KEY` set. In Workspace Settings, separately enable Gemini, saved-context sharing, and automatic memory according to what you want to evaluate. Google may use free-tier requests to improve its products.
+Set `AI_ENABLED=true` and `GROQ_API_KEY` privately in `.env`. In Workspace Settings, enable AI processing and choose whether to share saved context, use memory or enable automatic capture. The legacy `GEMINI_MODEL` setting is no longer read.
+
+GroqCloud model access is specific to the project and organization. Check the three IDs against the response from `GET https://api.groq.com/openai/v1/models` using your private key locally. In Git Bash, load the key without echoing it and pass the header on standard input to curl.
+
+```bash
+read -rsp "Groq API key: " groq_test_key; echo
+printf 'Authorization: Bearer %s\n' "$groq_test_key" |
+  curl --fail-with-body --silent --show-error --header @- https://api.groq.com/openai/v1/models
+unset groq_test_key
+```
+
+| Model ID | When selected |
+| --- | --- |
+| `openai/gpt-oss-120b` | Plan mode, complex or ambiguous requests |
+| `openai/gpt-oss-20b` | Routine requests |
+| `qwen/qwen3.8-27b` | Routine requests, Preview availability |
+
+Routing runs locally once per turn. A definitive first-request rejection for an unavailable routine model can move the turn to the other routine model once, subject to the same limits. Every attempt counts. If a test request hits a provider limit, wait for the window to reset. Account access and quotas must be verified in GroqCloud.
+
+To smoke-test locally, use synthetic prompts. In Discuss, try a greeting and ask for the current time over a few separate turns until you see both routine model IDs in **Execution details**. Repeat in Plan with a plain planning request and a request that needs the current-time tool. Check for GPT-OSS 120B and a tool entry where applicable. Confirm the attempted and responding models in the trace.
+
+Retain `GEMINI_API_KEY` only if you want to index text or use semantic retrieval. The existing `gemini-embedding-001` 768-dimensional vector version is preserved. With only a Groq key, the assistant still runs and Knowledge falls back to keyword search. Google may use free-tier embedding submissions to improve its products.
 
 1. In a global discussion, send `I like apples more than oranges.`. Check for a global personal preference receipt and ask about the preference in a new chat. Correct it with `I now prefer oranges instead of apples.`. Inspect the revision history and try Undo.
 2. Select a project created for synthetic tests. Send `Confirmed: use PostgreSQL.`, then ask a new chat in that project about the decision. A conflicting decision should need review. Global conversations omit project records.
 3. Import synthetic requirements in project Knowledge. Choose **Index with Gemini**, then continue indexing each batch as needed. Search semantically and ask the project assistant for evidence with source IDs and line or page ranges.
 4. In **Plan**, ask for a project dashboard without specifying its audience or location. Look for specific clarification questions and check that the task count stays the same.
 5. In **Act**, ask for tasks based on saved requirements. Inspect the exact proposed batch, approve it once, and verify the tasks. Reject a second proposal and verify no new task was added.
-6. Enable **Temporary chat** and send a preference. Leaving temporary mode clears its browser working history. It sends messages to Gemini and increments usage, while durable conversation, memory, action and trace writes are disabled.
+6. Enable **Temporary chat** and send a preference. Leaving temporary mode clears its browser working history. It sends messages to Groq and increments usage, while durable conversation, memory, action and trace writes are disabled.
 
 ## Architecture
 
@@ -74,17 +95,18 @@ flowchart TD
     Flask --> Auth[Supabase Auth]
     Auth -->|Verified account| Flask
     Flask --> DB[PostgreSQL and pgvector]
-    Flask -->|Consent and quota checks| Gemini[Gemini API]
-    Gemini -->|Native function requests| Flask
+    Flask -->|Conversational requests| Groq[GroqCloud]
+    Groq -->|Native function requests| Flask
+    Flask -->|Optional text embeddings| Gemini[Gemini Embeddings]
     Flask -->|Exact approval and scoped writes| DB
 ```
 
 - Workspaces use a verified Supabase Auth identity and a dedicated `workspace_backend` PostgreSQL login. Flask verifies the Auth access token through `/auth/v1/user`, then supplies that verified subject as transaction-local claims. The backend role has table-specific privileges, is subject to RLS, and never contains admin or service-role credentials. Authenticated Data API callers use their own JWT and have owner-scoped reads. They cannot write through the Data API or access private runs, approval state, policies or quota tables. All cross-record ownership relationships use composite foreign keys. Vector search is a security-invoker RPC.
-- Settings independently control Gemini processing, sharing stored context, using memory, and automatic capture. Automatic memory uses native Gemini calls in the same turn. The server validates verbatim evidence, category and project scope. It stores only the active revision in retrieval, dedupes normalized keys and preserves revision history. Manual indexing can add an embedding to the active revision. Unindexed memory uses structured and text lookup. Deleting a memory removes its revisions and embeddings. Existing chat messages and reviewed action history remain.
+- Settings independently control AI processing, sharing stored context, using memory, and automatic capture. Automatic memory uses native Groq function calls in the same turn. The server validates verbatim evidence, category and project scope. It stores only the active revision in retrieval, dedupes normalized keys and preserves revision history. Manual indexing can add an embedding to the active revision. Unindexed memory uses structured and text lookup. Deleting a memory removes its revisions and embeddings. Existing chat messages and reviewed action history remain.
 - Project rules and general instructions are loaded in predictable order. Model-written text cannot change executable policy. Project decisions and rules use typed memory records. Reviewed changes appear as proposals until accepted. Temporary chats require no conversation record and can read scoped data only with saved-context consent.
 - Global document search covers global documents. Project document search covers the selected project. Project assistant memory may also include global preferences and instructions. Indexed chunks use the same 768-dimensional version for document and query vectors, normalized for cosine similarity. Retrieval is top four with a default 0.55 cutoff, and keyword fallback is labeled. Imports retain extracted text and locators, with no storage bucket or original file. PDF OCR is outside scope.
-- Native Gemini tool execution is explicit and bounded. Per turn, the server allows six model calls and eight tool requests, and reserves a final generation call when feasible. Quotas count each provider request including embeddings, and use UTC windows. Business mutations require Act mode and an exact approval by default. The optional per-turn low-risk switch requires a matching explicit create request, such as `Create task Review keyboard access`. Policy changes and deletion use the manual UI.
-- Approvals are scoped to the run and user, expire after 15 minutes, and resolve atomically. A per-account database lock serializes AI runs and approval execution. Repeated request IDs return the original run. Successful tool writes and their receipts commit together. An interrupted turn is marked failed on resubmission of the same request ID or through its execution details. Review recorded writes before making a new request. Opaque Gemini signatures are echoed within the short request and are left out of durable traces. The app does not store chain-of-thought.
+- Native Groq tool execution is explicit and bounded. Per turn, the server allows six model calls and eight tool requests, and reserves a final generation call when feasible. Quotas count each provider request including embeddings, and use UTC windows. Business mutations require Act mode and an exact approval by default. The optional per-turn low-risk switch requires a matching explicit create request, such as `Create task Review keyboard access`. Policy changes and deletion use the manual UI.
+- Approvals are scoped to the run and user, expire after 15 minutes, and resolve atomically. A per-account database lock serializes AI runs and approval execution. Repeated request IDs return the original run. Successful tool writes and their receipts commit together. An interrupted turn is marked failed on resubmission of the same request ID or through its execution details. Review recorded writes before making a new request. Assistant tool call IDs link results during a turn. Saved execution details record attempted and responding models with short routing reasons. Provider reasoning is excluded from the conversation and trace.
 - Source, session and quota state assume short-lived Flask instances. There is no durable filesystem dependency. See the hosted setup notes below for the Vercel and Supabase configuration.
 
 ## Hosted Supabase and Vercel
@@ -92,6 +114,8 @@ flowchart TD
 For a fresh hosted database, apply the [foundation migration](../supabase/migrations/20261206000100_foundation.sql) with an administrative account. Enable sign-in for administrator-created Supabase Auth users and keep public sign-ups disabled. Provision a password for the existing restricted `workspace_backend` role through your hosted database administration workflow. The included provisioning script targets only the isolated loopback stack. Set the application connection to the restricted role over TLS through a suitable Supabase connection or transaction pooler. Use the Supabase publishable key in the app and keep administrative credentials in your database administration environment.
 
 For Vercel, use the Flask entry point and CDN assets under `public/`, set `COOKIE_SECURE=true`, provide a stable `FLASK_SECRET_KEY`, and keep AI off until quota and provider eligibility are checked. Keep deployment credentials in the hosting environment.
+
+Before releasing the Groq migration, set the intended environment's `GROQ_API_KEY` privately. Keep the optional embedding key if semantic retrieval is in use. No database migration is needed. To roll back, restore the prior deployment or code and its previous Gemini generation settings (`GEMINI_API_KEY`, `GEMINI_MODEL`, `AI_ENABLED`). Keep the same database. Existing conversations and vectors can be read by the previous application.
 
 ### Run the test suite
 
@@ -114,10 +138,10 @@ The admin key is used only by the test harness to create and remove synthetic Au
 
 The app opens bounded PostgreSQL pools on demand. Defaults allow **four short work checkouts** and **two separate AI lease checkouts per Python process**. A checkout waits up to three seconds before returning a retryable 503; idle connections retire after 60 seconds and physical connections cycle after at most 600 seconds plus active checkout time. The pool starts with zero connections. See the `DB_POOL_*` and `DB_LEASE_POOL_SIZE` variables in [`.env.example`](../.env.example). Leave headroom for other database clients and any additional worker processes or warm Vercel instances. The per-process limits do not set a deployment-wide connection cap.
 
-Each work transaction sets the verified account claims, UTC timezone, timeouts and search path in one statement. The separate lease uses a transaction advisory lock across the AI turn. On a transaction-mode proxy this intentionally pins one backend connection for the lifetime of each admitted turn. All ordinary work checkouts are available to those turns, and Gemini calls run outside their work transactions. Prepared statements remain disabled for pooler compatibility.
+Each work transaction sets the verified account claims, UTC timezone, timeouts and search path in one statement. The separate lease uses a transaction advisory lock across the AI turn. On a transaction-mode proxy this intentionally pins one backend connection for the lifetime of each admitted turn. All ordinary work checkouts are available to those turns, and provider calls run outside their work transactions. Prepared statements remain disabled for pooler compatibility.
 
-Supabase Auth and Gemini each reuse an HTTP client. Bearer tokens and API keys are request-specific, upstream cookies are discarded, and protected requests continue to verify with Supabase Auth. Saved execution details are fetched on demand in bounded batches. Approvals and running turns are refreshed when opened.
+Supabase Auth, Groq and Gemini embeddings each reuse a separate HTTP client. Bearer tokens and API keys are request-specific, upstream cookies are discarded, and protected requests continue to verify with Supabase Auth. Saved execution details are fetched on demand in bounded batches. Approvals and running turns are refreshed when opened.
 
 For the measured results, methodology, and same-region comparison steps, see [performance verification](../tests/PERFORMANCE.md).
 
-Official integration references: [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing), [Supabase Local Development](https://supabase.com/docs/guides/local-development), [Supabase RAG permissions](https://supabase.com/docs/guides/ai/rag-with-permissions), [Vercel Python runtime](https://vercel.com/docs/functions/runtimes/python).
+Official integration references: [Groq local tool calling](https://console.groq.com/docs/tool-use/local-tool-calling), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing), [Supabase Local Development](https://supabase.com/docs/guides/local-development), [Supabase RAG permissions](https://supabase.com/docs/guides/ai/rag-with-permissions), [Vercel Python runtime](https://vercel.com/docs/functions/runtimes/python).

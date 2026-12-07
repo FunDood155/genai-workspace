@@ -1,3 +1,4 @@
+import json
 import os
 from collections import deque
 from uuid import uuid4
@@ -10,6 +11,11 @@ from workspace.db import transaction
 from workspace.provider import ProviderError, Reply
 
 
+def tool_call(name, args, identity=None):
+    return {"id": identity or f"call_{uuid4().hex}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}
+
+
 class ScriptedProvider:
     def __init__(self):
         self.replies = deque()
@@ -17,21 +23,20 @@ class ScriptedProvider:
         self.embedding_requests = []
         self.fail_embedding = False
 
-    def generate(self, system, history, tools):
-        self.requests.append((system, history.copy(), tools))
+    def generate(self, system, history, tools, model, timeout):
+        self.requests.append((system, history.copy(), tools, model))
         if not self.replies:
-            return Reply({"role":"model","parts":[{"text":"Ready."}]}, 15)
+            return Reply("Ready.", 15)
         reply = self.replies.popleft()
         if isinstance(reply, Exception):
             raise reply
         return reply
 
     def call(self, name, **kwargs):
-        self.replies.append(Reply({"role":"model","parts":[{"functionCall":{"name":name,"args":kwargs},
-                                                           "thoughtSignature":"opaque-test-signature"}]},18))
+        self.replies.append(Reply(tokens=18, calls=[tool_call(name, kwargs)]))
 
     def answer(self, text):
-        self.replies.append(Reply({"role":"model","parts":[{"text":text}]},14))
+        self.replies.append(Reply(text, 14))
 
     def embed(self, texts, kind):
         self.embedding_requests.append((texts,kind))
@@ -99,6 +104,7 @@ def app(local_env,provider):
                            SUPABASE_URL=local_env["M06_TEST_URL"],
                            SUPABASE_PUBLISHABLE_KEY=local_env["M06_TEST_PUBLISHABLE"],COOKIE_SECURE=False,
                            SECRET_KEY="test-only-flash-config",AI_ENABLED=True,PROVIDER_FACTORY=lambda:provider,
+                           EMBEDDING_FACTORY=lambda:provider,
                            AI_APP_MINUTE_CAP=10000,AI_APP_DAILY_CAP=100000,AI_USER_DAILY_CAP=200))
     yield application
     application.extensions["workspace_connections"].close()

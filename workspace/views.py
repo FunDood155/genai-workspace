@@ -10,7 +10,7 @@ from flask import (Blueprint, abort, current_app, flash, g, jsonify, make_respon
 from . import agent, auth, knowledge, manual, memory
 from .db import transaction
 from .models import Conversation, Memory, NewChat, Note, Project, Settings, Task, Turn
-from .quota import allowed
+from .quota import allowed, generation_enabled
 
 pages = Blueprint("pages", __name__)
 NAV = [("today","Today","sun"),("assistant","Assistant","spark"),("projects","Projects","folder"),
@@ -333,7 +333,7 @@ def settings():
         usage = db.one("""select used from workspace_private.user_budget
                          where bucket=(now() at time zone 'UTC')::date""")
         return workspace_view(db,"settings","Settings",settings=db.settings(),
-                              ai_server=current_app.config["AI_ENABLED"],usage=usage["used"] if usage else 0,
+                              ai_server=generation_enabled(),usage=usage["used"] if usage else 0,
                               cap=current_app.config["AI_USER_DAILY_CAP"])
 
 

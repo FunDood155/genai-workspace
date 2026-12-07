@@ -154,8 +154,12 @@ function setupAssistant(form) {
     const area = element("div", "", "run-area");
     const traces = element("ul");
     const sources = new Map();
-    details.append(element("summary", data.id ? "Execution details" : "Sources"));
-    for (const event of data.events || []) {
+    const events = data.events || [];
+    const response = events.find(event => event.kind === "model_response");
+    const attempted = new Set();
+    details.append(element("summary", data.id || events.some(event => event.kind === "model_attempt")
+      ? "Execution details" : "Sources"));
+    for (const event of events) {
       const detail = event.detail || event;
       const result = detail.result || {};
       if (detail.name) {
@@ -165,6 +169,15 @@ function setupAssistant(form) {
       if (event.kind === "context") {
         traces.append(element("li", "Saved memory IDs supplied · " + (detail.memory_ids?.join(", ") || "none")));
       }
+      if (event.kind === "model_response") {
+        traces.append(element("li", "Model responded · " + detail.model + " · " + detail.reason));
+      }
+      if (event.kind === "model_attempt" && response?.detail.model !== detail.model &&
+          !attempted.has(detail.model)) {
+        traces.append(element("li", "Model attempted · " + detail.model + " · " + detail.reason));
+        attempted.add(detail.model);
+      }
+      if (result.fallback) traces.append(element("li", result.fallback));
       if (event.kind === "interrupted") traces.append(element("li",detail.message));
       for (const source of result.sources || []) sources.set(source.id, source);
       if (result.memory_id && result.status === "saved") {
@@ -199,7 +212,8 @@ function setupAssistant(form) {
       for (const source of sources.values()) list.append(element("li", source.title + " · " + source.locator + " · " + source.id));
       details.append(list);
     }
-    if (data.id) details.append(element("small", data.status + " · " + data.model_calls + " Gemini calls"),traces);
+    if (data.id) details.append(element("small", data.status + " · " + data.model_calls + " model calls"));
+    if (traces.children.length) details.append(traces);
     if (data.status === "running" && data.id) {
       const recover = element("button", "Check interrupted turn");
       recover.type = "button";
@@ -215,7 +229,7 @@ function setupAssistant(form) {
       });
       area.append(recover);
     }
-    if (data.id || sources.size) area.append(details);
+    if (data.id || sources.size || traces.children.length) area.append(details);
     container.replaceChildren(area);
   }
   function renderRun(container, data) {
@@ -276,7 +290,7 @@ function setupAssistant(form) {
     updateControls();
     const userMessage = message("user",text);
     scrollLatest();
-    feedback.textContent = "Gemini is working…";
+    feedback.textContent = "Groq is working…";
     try {
       const data = await api("/api/turns", {conversation_id: temporary ? null : thread,
         project_id: form.dataset.project || null, request_id: requestId, mode, temporary,

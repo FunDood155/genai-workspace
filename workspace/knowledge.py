@@ -7,7 +7,7 @@ from pypdf import PdfReader
 from werkzeug.exceptions import Conflict, HTTPException, UnprocessableEntity
 
 from .db import transaction, turn_lock
-from .provider import MODEL_VERSION, ProviderError, adapter, vector_param
+from .provider import MODEL_VERSION, ProviderError, embedding_adapter, vector_param
 from .quota import allowed, reserve
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -74,7 +74,7 @@ def upload(db, scope, filename, raw):
 def index_document(actor, document_id, reset=False):
     with turn_lock(actor):
         with transaction(actor) as db:
-            allowed(db.settings(), context=True)
+            allowed(db.settings(), context=True, embedding=True)
             doc = db.get("documents", document_id, lock=True)
             db.scope(doc["project_id"], writable=True)
             if reset:
@@ -86,8 +86,8 @@ def index_document(actor, document_id, reset=False):
         if not batch:
             return "This document is already indexed."
         try:
-            reserve(actor, context=True)
-            vectors = adapter().embed([row["body"] for row in batch], "RETRIEVAL_DOCUMENT")
+            reserve(actor, context=True, embedding=True)
+            vectors = embedding_adapter().embed([row["body"] for row in batch], "RETRIEVAL_DOCUMENT")
         except (ProviderError, HTTPException) as exc:
             with transaction(actor) as db:
                 db.update("documents", document_id, status="failed")
@@ -105,14 +105,14 @@ def index_document(actor, document_id, reset=False):
 def index_memory(actor, memory_id):
     with turn_lock(actor):
         with transaction(actor) as db:
-            allowed(db.settings(), context=True)
+            allowed(db.settings(), context=True, embedding=True)
             memory = db.get("memories", memory_id)
             db.scope(memory["project_id"], writable=True)
             revision = memory["current_revision"]
             item = db.one("select value from memory_revisions where memory_id=%s and revision=%s",
                           (memory_id, revision))
-        reserve(actor, context=True)
-        vector = adapter().embed([item["value"]], "RETRIEVAL_DOCUMENT")[0]
+        reserve(actor, context=True, embedding=True)
+        vector = embedding_adapter().embed([item["value"]], "RETRIEVAL_DOCUMENT")[0]
         with transaction(actor) as db:
             current = db.get("memories", memory_id, lock=True)
             if current["current_revision"] != revision:
@@ -124,8 +124,8 @@ def index_memory(actor, memory_id):
 
 def embed_query(actor, query):
     try:
-        reserve(actor, context=True)
-        return vector_param(adapter().embed([query], "RETRIEVAL_QUERY")[0]), None
+        reserve(actor, context=True, embedding=True)
+        return vector_param(embedding_adapter().embed([query], "RETRIEVAL_QUERY")[0]), None
     except (HTTPException, ProviderError) as exc:
         return None, getattr(exc, "description", str(exc))
 

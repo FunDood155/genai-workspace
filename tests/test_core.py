@@ -8,7 +8,6 @@ from workspace.agent import exact_action
 from workspace.knowledge import extract
 from workspace.memory import capture_guard, normalize
 from workspace.models import Capture, TaskBatch
-from workspace.provider import Gemini
 
 from conftest import form, post_json, rest, send
 
@@ -56,22 +55,6 @@ def test_extract_ranges_and_validation():
     for name,raw in [("scan.pdf",b"invalid PDF"),("bad.exe",b"text"),("binary.txt",b"hi\0")]:
         with pytest.raises(Exception,match="422"):
             extract(name,raw)
-
-
-def test_native_wire_and_continuation():
-    seen=[]
-    class FixtureGemini(Gemini):
-        def request(self, endpoint,payload):
-            seen.append((endpoint,payload))
-            return {"candidates":[{"content":{"role":"model","parts":[
-                {"text":"hidden","thought":True},{"functionCall":{"name":"current_time","args":{},"id":"tool-1"},
-                                                  "thoughtSignature":"opaque"},{"text":"Visible."}]}}],
-                    "usageMetadata":{"totalTokenCount":19}}
-    with create_app({"TESTING":True}).app_context():
-        reply=FixtureGemini().generate("System",[],[{"name":"current_time"}])
-        assert reply.text=="Visible." and reply.calls[0]["id"]=="tool-1"
-        assert seen[0][1]["toolConfig"]["functionCallingConfig"]["mode"]=="AUTO"
-        assert reply.content["parts"][1]["thoughtSignature"]=="opaque"
 
 
 def test_auth_manual_crud_ai_off(app,accounts,signed,local_env):

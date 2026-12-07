@@ -1,78 +1,177 @@
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from math import isfinite, sqrt
 
 import httpx
 from flask import current_app
 
+from .model_router import GENERATION_MODELS, HEAVY_MODEL
+
 EMBEDDING = "gemini-embedding-001"
 DIMENSION = 768
 MODEL_VERSION = f"{EMBEDDING}:{DIMENSION}:v1"
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
 class ProviderError(Exception):
+    def __init__(self, message, *, tokens=0):
+        super().__init__(message)
+        self.tokens = tokens
+
+
+class ModelUnavailable(ProviderError):
     pass
 
 
 @dataclass
 class Reply:
-    content: dict
+    text: str = ""
     tokens: int = 0
+    calls: list[dict] = field(default_factory=list)
 
     @property
-    def text(self):
-        return "\n".join(part["text"] for part in self.content.get("parts", [])
-                         if part.get("text") and not part.get("thought"))
-
-    @property
-    def calls(self):
-        return [part["functionCall"] for part in self.content.get("parts", []) if "functionCall" in part]
+    def message(self):
+        return {"role": "assistant", "content": self.text or None, "tool_calls": self.calls}
 
 
-class Gemini:
+def valid_usage(usage):
+    if not isinstance(usage, dict):
+        return 0
+    total = usage.get("total_tokens")
+    return total if type(total) is int and 0 <= total <= 2_000_000 else 0
+
+
+def groq_reply(result):
+    tokens = valid_usage(result.get("usage")) if isinstance(result, dict) else 0
+    try:
+        choice = result["choices"][0]
+        message = choice["message"]
+        text = message.get("content")
+        raw_calls = message.get("tool_calls")
+        if ((text is not None and not isinstance(text, str))
+                or (raw_calls is not None and not isinstance(raw_calls, list))):
+            raise ValueError
+        # Ignore provider reasoning fields and strip inline reasoning if a model emits it anyway.
+        text = re.sub(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", "", text or "",
+                      flags=re.IGNORECASE | re.DOTALL).replace("\x00", "").strip()
+        text.encode("utf-8")
+        calls, ids = [], set()
+        for call in raw_calls or []:
+            identity, function = call["id"], call["function"]
+            name, arguments = function["name"], function["arguments"]
+            if (call["type"] != "function" or not re.fullmatch(r"[\w-]{1,128}", identity, re.ASCII)
+                    or identity in ids or not re.fullmatch(r"[\w-]{1,64}", name, re.ASCII)
+                    or not isinstance(arguments, str)):
+                raise ValueError
+            arguments.encode("utf-8")
+            ids.add(identity)
+            calls.append({"id": identity, "type": "function",
+                          "function": {"name": name, "arguments": arguments}})
+        if choice.get("finish_reason") == "length":
+            raise ProviderError("Groq reached its reply limit. Try a shorter or narrower request.", tokens=tokens)
+        if choice.get("finish_reason") == "content_filter" or not (text or calls):
+            raise ValueError
+        return Reply(text, tokens, calls)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        raise ProviderError("Groq returned no usable reply. Try rephrasing or try again later.",
+                            tokens=tokens) from None
+
+
+def groq_rejection(response, model):
+    status = response.status_code
+    try:
+        detail = response.json()["error"]
+        code = detail.get("code")
+        message = detail.get("message")
+        invalid_tool = code == "tool_use_failed" or "failed_generation" in detail
+    except (AttributeError, KeyError, TypeError, ValueError):
+        code, message, invalid_tool = None, None, False
+    unavailable_codes = (
+        "model_not_found", "model_decommissioned", "model_not_available", "model_not_allowed",
+        "model_permission_blocked_org", "model_permission_blocked_project", "model_permission_denied",
+        "model_access_denied", "model_disabled",
+    )
+    explicit_model_denial = isinstance(message, str) and re.search(
+        rf"`?{re.escape(model)}`?\s+(?:is\s+)?(?:disabled|blocked|restricted|"
+        r"unavailable|not (?:found|available|allowed)|does not exist|decommissioned)\b",
+        message, re.IGNORECASE,
+    )
+    if status in (400, 403, 404) and (code in unavailable_codes or explicit_model_denial):
+        return ModelUnavailable("The selected Groq model is unavailable. Check model access in GroqCloud.")
+    if status == 401:
+        return ProviderError("Groq rejected the API key. Check the server's Groq credential.")
+    if status in (403, 404):
+        return ProviderError("Groq denied access to the requested resource. Check the key and model permissions.")
+    if status == 429:
+        return ProviderError("Groq's rate limit was reached. Wait before trying again. Manual tools are available.")
+    if status in (400, 422) and invalid_tool:
+        return ProviderError("Groq returned an invalid tool request. Try a narrower request.")
+    if status >= 500:
+        return ProviderError("Groq is temporarily unavailable. Try again later.")
+    return ProviderError("Groq could not process this request. Try rephrasing or using a shorter prompt.")
+
+
+class Groq:
+    def __init__(self):
+        self.key = current_app.config["GROQ_API_KEY"]
+
+    def generate(self, system, history, tools, model, timeout):
+        if model not in GENERATION_MODELS:
+            raise ValueError("Use an allowlisted Groq model.")
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": system}, *history],
+            "max_completion_tokens": 1600,
+            "temperature": 0.2,
+            "reasoning_format": "hidden",
+        }
+        if model.startswith("openai/"):
+            payload["reasoning_effort"] = "medium" if model == HEAVY_MODEL else "low"
+        if tools:
+            payload["tools"] = [{"type": "function", "function": tool} for tool in tools]
+            payload["tool_choice"] = "auto"
+        try:
+            response = current_app.extensions["workspace_connections"].http("groq").post(
+                GROQ_CHAT_URL, headers={"Authorization": f"Bearer {self.key}"}, json=payload,
+                timeout=httpx.Timeout(timeout, connect=min(3, timeout)),
+            )
+            response.raise_for_status()
+            return groq_reply(response.json())
+        except httpx.HTTPStatusError as exc:
+            raise groq_rejection(exc.response, model) from None
+        except httpx.TimeoutException:
+            raise ProviderError("Groq timed out. Try again later.") from None
+        except httpx.RequestError:
+            raise ProviderError("The workspace could not reach Groq. Try again later.") from None
+        except ValueError:
+            raise ProviderError("Groq returned no usable reply. Try again later.") from None
+
+
+class GeminiEmbeddings:
     def __init__(self):
         self.key = current_app.config["GEMINI_API_KEY"]
-        self.model = current_app.config["GEMINI_MODEL"]
-
-    def request(self, endpoint, payload):
-        try:
-            response = current_app.extensions["workspace_connections"].http("gemini").post("https://generativelanguage.googleapis.com/v1beta/models/" + endpoint,
-                                  headers={"x-goog-api-key": self.key}, json=payload,
-                                  timeout=httpx.Timeout(7, connect=3))
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 429:
-                raise ProviderError("Gemini capacity or quota is exhausted. Manual tools are available.") from None
-            raise ProviderError("Gemini could not accept this request. Check model access and try again.") from None
-        except (ValueError, httpx.RequestError):
-            raise ProviderError("Gemini did not return a usable response. Try again later.") from None
-
-    def generate(self, system, contents, tools):
-        payload = {"systemInstruction": {"parts": [{"text": system}]}, "contents": contents,
-                   "generationConfig": {"maxOutputTokens": 1600, "temperature": 0.2}}
-        if tools:
-            payload["tools"] = [{"functionDeclarations": tools}]
-            payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
-        result = self.request(f"{self.model}:generateContent", payload)
-        try:
-            content = result["candidates"][0]["content"]
-            if not content.get("parts"):
-                raise ValueError
-            # Gemini continuation signatures remain opaque and are echoed only in this bounded turn.
-            return Reply(content, int(result.get("usageMetadata", {}).get("totalTokenCount", 0)))
-        except (KeyError, IndexError, ValueError, TypeError):
-            raise ProviderError("Gemini returned no usable reply.") from None
 
     def embed(self, texts, task):
-        result = self.request(f"{EMBEDDING}:batchEmbedContents", {"requests": [
+        payload = {"requests": [
             {"model": f"models/{EMBEDDING}", "content": {"parts": [{"text": text}]},
              "taskType": task, "outputDimensionality": DIMENSION} for text in texts
-        ]})
+        ]}
         try:
-            vectors = [normalize_vector(item["values"]) for item in result["embeddings"]]
+            response = current_app.extensions["workspace_connections"].http("gemini").post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING}:batchEmbedContents",
+                headers={"x-goog-api-key": self.key}, json=payload, timeout=httpx.Timeout(7, connect=3),
+            )
+            response.raise_for_status()
+            vectors = [normalize_vector(item["values"]) for item in response.json()["embeddings"]]
             if len(vectors) != len(texts):
                 raise ValueError
             return vectors
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                raise ProviderError("Gemini embedding capacity or quota is exhausted.") from None
+            raise ProviderError("Gemini could not index or search this content. Check embedding access.") from None
+        except httpx.RequestError:
+            raise ProviderError("The workspace could not reach Gemini embeddings.") from None
         except (KeyError, ValueError, OverflowError, TypeError):
             raise ProviderError("Gemini returned incompatible embeddings.") from None
 
@@ -90,6 +189,9 @@ def vector_param(values):
     return "[" + ",".join(str(value) for value in normalize_vector(values)) + "]"
 
 
-def adapter():
-    factory = current_app.config.get("PROVIDER_FACTORY") or Gemini
-    return factory()
+def generation_adapter():
+    return (current_app.config.get("PROVIDER_FACTORY") or Groq)()
+
+
+def embedding_adapter():
+    return (current_app.config.get("EMBEDDING_FACTORY") or GeminiEmbeddings)()

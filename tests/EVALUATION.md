@@ -1,6 +1,6 @@
 # Foundation evaluation
 
-All fixtures use synthetic content. Offline checks test Python validation and the Gemini request shape. Integration checks use isolated PostgreSQL 17/pgvector with real Supabase Auth and PostgREST. In the execution environment these were run as standalone processes with a loopback gateway because Docker was unavailable. Desktop and mobile checks use Chromium. Provider generation and embedding outputs are scripted in these tests.
+All fixtures use synthetic content. Offline checks test Python validation and the Groq request shape, local routing and provider failure handling. Integration checks use isolated PostgreSQL 17/pgvector with real Supabase Auth and PostgREST. In the execution environment these were run as standalone processes with a loopback gateway because Docker was unavailable. Desktop and mobile checks use Chromium. Provider generation and embedding outputs are scripted in these tests.
 
 | # | Case | Expected outcome |
 | --- | --- | --- |
@@ -51,4 +51,4 @@ The mock embedding vectors have one fixed axis per indexed topic and a separate 
 - 34 pytest cases passed with the isolated local services.
 - The ten-query retrieval run returned 8/8 expected positives and 0/2 false matches with scripted vectors.
 - The two-account test used real GoTrue authentication and PostgREST read/write permission checks, including vector RPC isolation.
-- Live Gemini, Docker Desktop on Windows, a deployed Vercel build, and hosted Supabase were outside this verification run.
+- Live provider testing, Docker Desktop on Windows, a deployed Vercel build, and hosted Supabase were outside this verification run.
