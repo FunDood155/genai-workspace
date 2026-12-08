@@ -19,6 +19,10 @@ class ProviderError(Exception):
         self.tokens = tokens
 
 
+class InvalidToolRequest(ProviderError):
+    pass
+
+
 class ModelUnavailable(ProviderError):
     pass
 
@@ -103,9 +107,12 @@ def groq_rejection(response, model):
     if status in (403, 404):
         return ProviderError("Groq denied access to the requested resource. Check the key and model permissions.")
     if status == 429:
-        return ProviderError("Groq's rate limit was reached. Wait before trying again. Manual tools are available.")
+        retry = response.headers.get("retry-after", "")
+        wait = (f" Try again in about {int(retry)} seconds." if re.fullmatch(r"[0-9]{1,5}", retry)
+                and 1 <= int(retry) <= 86400 else " Wait before trying again.")
+        return ProviderError("Groq's provider rate limit was reached." + wait + " Manual tools are available.")
     if status in (400, 422) and invalid_tool:
-        return ProviderError("Groq returned an invalid tool request. Try a narrower request.")
+        return InvalidToolRequest("Groq returned an invalid tool request. Try a narrower request.")
     if status >= 500:
         return ProviderError("Groq is temporarily unavailable. Try again later.")
     return ProviderError("Groq could not process this request. Try rephrasing or using a shorter prompt.")

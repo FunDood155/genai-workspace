@@ -1,8 +1,12 @@
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 from flask import current_app
 from psycopg.types.json import Jsonb
 from werkzeug.exceptions import Forbidden, NotFound, ServiceUnavailable, TooManyRequests
 
 from .db import transaction
+from .provider import EMBEDDING
 
 
 def generation_enabled():
@@ -25,8 +29,10 @@ def allowed(settings, context=False, *, embedding=False):
         raise Forbidden("Enable saved context sharing in Settings to use stored records with AI.")
 
 
-def reserve(actor, context=False, *, embedding=False, run=None, attempt=0, tokens=0, route=None):
+def reserve(actor, context=False, *, embedding=False, run=None, attempt=0, tokens=0, route=None, model=None, purpose=None):
     config = current_app.config
+    model = EMBEDDING if embedding else route["model"] if route else model
+    purpose = "embedding" if embedding else "assistant" if route else purpose
     with transaction(actor) as db:
         allowed(db.settings(), context, embedding=embedding)
         # Each successive reservation depends on the previous one, preserving lock order
@@ -46,6 +52,12 @@ def reserve(actor, context=False, *, embedding=False, run=None, attempt=0, token
                     select %s::uuid,(now() at time zone 'UTC')::date,1 from minute
                     on conflict (owner_id,bucket) do update set used=b.used+1
                     where b.used<%s returning used
+                ), attributed as (
+                    insert into workspace_private.usage_breakdown as model_usage(owner_id,bucket,model,purpose,used)
+                    select %s::uuid,(now() at time zone 'UTC')::date,v.model,v.purpose,1
+                    from personal cross join (select %s::text as model,%s::text as purpose) v
+                    where v.model is not null
+                    on conflict (owner_id,bucket,model,purpose) do update set used=model_usage.used+1
                 ), recorded as (
                     update workspace_private.runs
                     set model_calls=%s, provider_tokens=provider_tokens+%s
@@ -62,7 +74,7 @@ def reserve(actor, context=False, *, embedding=False, run=None, attempt=0, token
                        exists (select 1 from personal) as personal,
                        exists (select 1 from recorded) as recorded""",
                 (config["AI_APP_DAILY_CAP"], config["AI_APP_MINUTE_CAP"], actor,
-                 config["AI_USER_DAILY_CAP"], attempt, tokens, run,
+                 config["AI_USER_DAILY_CAP"], actor, model, purpose, attempt, tokens, run,
                  Jsonb(route) if route else None))
         if not counts["app"]:
             raise TooManyRequests("Workspace AI limit reached. Try again when the usage window resets.")
@@ -70,3 +82,21 @@ def reserve(actor, context=False, *, embedding=False, run=None, attempt=0, token
             raise TooManyRequests("Your daily AI limit has been reached. It resets at midnight UTC.")
         if run and not counts["recorded"]:
             raise NotFound("That record is unavailable.")
+
+
+def usage_status(db, timezone):
+    config = current_app.config
+    totals = db.one("""select coalesce((select used from workspace_private.user_budget
+        where bucket=(now() at time zone 'UTC')::date),0) as personal,
+        coalesce((select used from workspace_private.app_budget where period='day' and
+             bucket=date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'),0) as app""")
+    models = db.all("""select model,purpose,used from workspace_private.usage_breakdown
+                       where bucket=(now() at time zone 'UTC')::date order by purpose,model""")
+    reset = (datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+             + timedelta(days=1)).astimezone(ZoneInfo(timezone))
+    return {"used": totals["personal"], "personal_cap": config["AI_USER_DAILY_CAP"],
+            "app_used": totals["app"], "app_cap": config["AI_APP_DAILY_CAP"],
+            "minute_cap": config["AI_APP_MINUTE_CAP"],
+            "remaining": max(0, min(config["AI_USER_DAILY_CAP"] - totals["personal"],
+                                     config["AI_APP_DAILY_CAP"] - totals["app"])),
+            "reset": reset.strftime("%d %b %Y, %H:%M %Z"), "models": models}

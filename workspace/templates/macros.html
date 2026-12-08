@@ -2,6 +2,7 @@
 <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
 {% if name == 'sun' %}<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/>
 {% elif name == 'spark' %}<path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4L12 2Z"/>
+{% elif name == 'arrow-up' %}<path d="M12 19V5m-6 6 6-6 6 6"/>
 {% elif name == 'folder' %}<path d="M3 6h7l2 3h9v10H3z"/>
 {% elif name == 'check' %}<rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/>
 {% elif name == 'book' %}<path d="M12 6c-3-2-7-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-2-1-6-1-9 1Zm0 0v14"/>
@@ -56,6 +57,9 @@
 <label class="wide">Description<textarea name="description" maxlength="5000" rows="3">{{ item.description if item else '' }}</textarea></label>
 <label>Status<select name="status">{% for state in ['active','paused','completed','archived'] %}<option value="{{ state }}" {% if item and item.status == state %}selected{% endif %}>{{ state|capitalize }}</option>{% endfor %}</select></label>
 <label>Deadline<input name="due" type="date" value="{{ item.due or '' if item else '' }}"></label>
+<input type="hidden" name="privacy_present" value="yes">
+<label class="wide checkline"><input type="checkbox" name="private_memory" value="yes" {% if item and item.private_memory %}checked{% endif %}> Keep project memory private</label>
+<p class="wide help">Private memories, rules, workflows and decisions stay in this project's assistant. Your tasks, notes and documents can still be found by your global assistant when relevant.</p>
 <div class="wide"><button class="primary">{{ 'Save project' if item else 'Create project' }}</button></div>
 </form>
 {% endmacro %}

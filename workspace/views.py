@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from datetime import datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -7,10 +8,10 @@ from werkzeug.exceptions import HTTPException
 from flask import (Blueprint, abort, current_app, flash, g, jsonify, make_response, redirect,
                    render_template, request, url_for)
 
-from . import agent, auth, knowledge, manual, memory
-from .db import transaction
+from . import agent, auth, knowledge, manual, memory, titles
+from .db import transaction, turn_lock
 from .models import Conversation, Memory, NewChat, Note, Project, Settings, Task, Turn
-from .quota import allowed, generation_enabled
+from .quota import allowed, generation_enabled, usage_status
 
 pages = Blueprint("pages", __name__)
 NAV = [("today","Today","sun"),("assistant","Assistant","spark"),("projects","Projects","folder"),
@@ -106,7 +107,8 @@ def today():
 def projects():
     with actor_db() as db:
         if request.method == "POST":
-            record = db.insert("projects", **Project.model_validate(form_data(Project.model_fields)).model_dump())
+            record = db.insert("projects", **Project.model_validate(form_data(Project.model_fields)).model_dump(),
+                               private_memory=request.form.get("private_memory") == "yes")
             flash("Project created.")
             return redirect(url_for("pages.project", project_id=record["id"]))
         records = db.all("""select p.*, count(t.id) total,count(t.id) filter(where t.status='done') done
@@ -120,11 +122,15 @@ def project(project_id):
     tab = request.args.get("tab","overview")
     if tab not in {"overview","tasks","knowledge","decisions","rules"}:
         abort(404)
-    with actor_db() as db:
+    guard = turn_lock(g.user["id"]) if request.method == "POST" and request.form.get("privacy_present") == "yes" else nullcontext()
+    with guard, actor_db() as db:
         record = db.scope(project_id)
         if request.method == "POST":
             data = Project.model_validate(form_data(Project.model_fields))
-            db.update("projects", project_id, **data.model_dump())
+            changes = data.model_dump()
+            if request.form.get("privacy_present") == "yes":
+                changes["private_memory"] = request.form.get("private_memory") == "yes"
+            db.update("projects", project_id, **changes)
             flash("Project updated.")
             return redirect(url_for("pages.project", project_id=project_id, tab=tab))
         rows = None
@@ -330,11 +336,9 @@ def settings():
                        (g.user["id"], *data.model_dump().values()))
             flash("Settings saved.")
             return redirect(url_for("pages.settings"))
-        usage = db.one("""select used from workspace_private.user_budget
-                         where bucket=(now() at time zone 'UTC')::date""")
-        return workspace_view(db,"settings","Settings",settings=db.settings(),
-                              ai_server=generation_enabled(),usage=usage["used"] if usage else 0,
-                              cap=current_app.config["AI_USER_DAILY_CAP"])
+        preferences = db.settings()
+        return workspace_view(db,"settings","Settings",settings=preferences,
+                              ai_server=generation_enabled(),usage=usage_status(db, preferences["timezone"]))
 
 
 @pages.get("/assistant")
@@ -348,17 +352,31 @@ def assistant():
         selected = db.scope(scope)
         threads = db.all("""select id,title from conversations where project_id is not distinct from %s::uuid
                          and archived=%s order by updated_at desc limit 75""",(scope,archived))
-        messages = db.all("""with recent_runs as (
-                                select id,coalesce(assistant_message_id,user_message_id) as message_id
-                                from workspace_private.runs where conversation_id=%s
+        messages = db.all(f"""with recent_runs as (
+                                select r.id,coalesce(assistant_message_id,user_message_id) as message_id,
+                                       exists(select 1 from workspace_private.approvals a where a.run_id=r.id) as has_approvals,
+                                       {agent.PRIVATE_HISTORY} as private_history
+                                from workspace_private.runs r where conversation_id=%s
                                 order by created_at desc limit 100
                            ), recent_messages as (
                                 select * from messages where conversation_id=%s
                                 order by created_at desc,id desc limit 100
                            )
-                           select m.*,r.id as run_id from recent_messages m
+                           select m.*,r.id as run_id,r.has_approvals,r.private_history from recent_messages m
                            left join recent_runs r on r.message_id=m.id order by m.created_at,m.id""",
                           (identity, identity)) if thread else []
+        if identity:
+            shown = [row["run_id"] for row in messages if row["run_id"]]
+            older_approvals = db.all("""select distinct r.id from workspace_private.runs r
+                 join workspace_private.approvals a on a.run_id=r.id where r.conversation_id=%s
+                 and a.status='pending' and a.expires_at>now() and not (r.id=any(%s::uuid[]))
+                 order by r.id limit 15""", (identity, shown))
+        else:
+            older_approvals = []
+        for item in messages:
+            if item["role"] == "assistant":
+                item["body"] = (agent.PRIVATE_REPLY if scope is None and item.get("private_history")
+                                else agent.hide_ids(item["body"]))
         settings = db.settings()
         try:
             allowed(settings)
@@ -366,7 +384,7 @@ def assistant():
         except HTTPException as exc:
             ai_notice = exc.description
         return workspace_view(db,"assistant","Assistant",scope=scope,selected=selected,threads=threads,
-                              thread=thread,archived=archived,messages=messages,
+                              thread=thread,archived=archived,messages=messages,older_approvals=older_approvals,
                               ai_notice=ai_notice,auto_policy=settings["action_policy"],
                               prefill="Help me plan today. Ask about priorities when needed." if request.args.get("plan") else "")
 
@@ -376,7 +394,7 @@ def create_chat():
     data = NewChat.model_validate(form_data({"title"}) | {"project_id": uid(request.form.get("project_id"))})
     with actor_db() as db:
         db.scope(data.project_id, writable=True)
-        chat = db.insert("conversations", **data.model_dump())
+        chat = db.insert("conversations", **data.model_dump(), auto_title="title" not in request.form)
     return redirect(url_for("pages.assistant",chat=chat["id"]))
 
 
@@ -385,7 +403,7 @@ def edit_chat(identity):
     data = Conversation.model_validate({"title":request.form.get("title"),
                                         "archived": request.form.get("archived") == "yes"})
     with actor_db() as db:
-        db.update("conversations",identity,**data.model_dump())
+        db.update("conversations",identity,**data.model_dump(),auto_title=False)
     return redirect(url_for("pages.assistant",chat=identity))
 
 
@@ -395,6 +413,11 @@ def turn():
     result = agent.run_turn(g.user["id"],data)
     from . import safe_markdown
     return jsonify(result | {"html": str(safe_markdown(result["text"]))})
+
+
+@pages.post("/api/conversations/<uuid:identity>/title")
+def improve_title(identity):
+    return jsonify(title=titles.improve(g.user["id"],identity))
 
 
 @pages.get("/api/runs/<uuid:identity>")

@@ -23,10 +23,10 @@ ROUTINE = re.compile(
     r"^(?:(?:please|(?:can|could|would) you)\s+)*(?:"
     r"(?:hi|hey|hello|thanks|thank you|good (?:morning|afternoon|evening))(?: there)?[!.\s]*$|"
     r"(?:list|show|find|search|summari[sz]e|recap|organize|sort|remember|note)\b|"
-    r"(?:create|add|update|complete|save|mark)\s+(?:(?:a|an|the|my|these|this|that)\s+)?"
-    r"(?:tasks?|notes?|memor(?:y|ies)|projects?)\b|"
-    r"(?:i prefer|i like|call me)\b|"
-    r"(?:what|who|where|when|which|how (?:many|much|do|does|can|is|to)|define|explain)\b)"
+    r"(?:create|add|update|complete|save|mark|rename|edit|delete|archive|restore|import|revise)\s+(?:(?:a|an|the|my|these|this|that)\s+)?"
+    r"(?:tasks?|notes?|memor(?:y|ies)|projects?|documents?)\b|"
+    r"(?:i prefer|i like|call me|my preferred|my favou?rite)\b|"
+    r"(?:wt|what|who|where|when|which|how (?:many|much|do|does|can|is|to)|define|explain)\b)"
 )
 
 

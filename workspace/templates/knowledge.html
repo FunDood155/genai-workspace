@@ -32,7 +32,7 @@
 </div></section>
 <section class="section"><h2>Documents</h2>
 <div class="rows">
-{% for doc in documents %}<details class="row"><summary><strong>{{ doc.title }}</strong><span class="row-meta">{{ doc.indexed }}/{{ doc.passages }} passages · {{ doc.status }}</span></summary>
+{% for doc in documents %}<details class="row" id="document-{{ doc.id }}"><summary><strong>{{ doc.title }}</strong><span class="row-meta">{{ doc.indexed }}/{{ doc.passages }} passages · {{ doc.status }}</span></summary>
 <div class="row-body">
 <form class="inline" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
 {{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}">

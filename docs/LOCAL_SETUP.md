@@ -121,6 +121,8 @@ For hosted semantic search, review and apply the [search function migration](../
 
 To roll back the Groq app release, restore the prior deployment or code and its previous Gemini generation settings (`GEMINI_API_KEY`, `GEMINI_MODEL`, `AI_ENABLED`). Keep the same database. Existing conversations and vectors can be read by the previous application.
 
+The global assistant requires the [Handoff 002 migration and release order](archive/002-global-assistant.md). The assistant uses automatic intent, while project-local chats remain available for private project memory. Hosted migration and deployment are separate actions.
+
 ### Run the test suite
 
 The offline cases run with `python -m pytest -q`. Set these additional variables for the isolated integration and browser tests. Use loopback URLs and the keys from the **local** Supabase status output.

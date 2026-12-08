@@ -42,10 +42,12 @@ function setupAssistant(form) {
   }
   function scrollLatest() { historyPanel.scrollTop = historyPanel.scrollHeight; }
   function updateControls() {
-    send.disabled = busy || !allowed || (archived && !temporary);
+    send.disabled = busy || !allowed || !field.value.trim() || (archived && !temporary);
+    send.setAttribute("aria-busy", String(busy));
+    send.setAttribute("aria-label", busy ? "Sending" : "Send");
     temporaryToggle.disabled = busy;
     const option = document.querySelector("#auto-option");
-    if (option) option.hidden = temporary || form.elements.mode.value !== "act";
+    if (option) option.hidden = temporary;
   }
   async function api(path, body) {
     const response = await fetch(path, body === undefined ? {} : {
@@ -81,6 +83,7 @@ function setupAssistant(form) {
   }
   temporaryToggle.addEventListener("click", enableTemporary);
   form.addEventListener("change", updateControls);
+  field.addEventListener("input", updateControls);
 
   function message(role, text, html) {
     stream.querySelector(".chat-empty")?.remove();
@@ -106,25 +109,38 @@ function setupAssistant(form) {
     form.append(element("button", "Undo"));
     return form;
   }
+  function readable(value) {
+    return String(value ?? "clear").replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "referenced record");
+  }
+
   function approvalCard(approval, refresh) {
     const card = element("section", "", "approval");
     const heading = ({"save_memory":"Review memory", "create_tasks":"Review task batch",
                       "update_task":"Review task update", "save_note":"Review note"})[approval.operation];
     card.append(element("strong", (heading || "Review proposed change") + " · " + approval.status));
-    const args = approval.arguments;
+    const display = approval.display || {};
+    if (display.target) card.append(element("p", readable(display.target), "help"));
+    if (display.record) card.append(element("p", readable(display.record)));
+    if (display.impact) card.append(element("p", readable(display.impact), "help"));
+    const args = display.after || approval.arguments || {};
     const list = element("ul");
     if (Array.isArray(args.tasks)) {
       for (const task of args.tasks) {
         const defaults = [task.status || "todo", task.priority || "normal", task.due || "no due date"];
-        list.append(element("li", task.title + " · " + defaults.join(" · ") +
-                            (task.description ? " · " + task.description : "")));
+        list.append(element("li", readable(task.title + " · " + defaults.join(" · ") +
+                            (task.description ? " · " + task.description : ""))));
       }
     } else {
       for (const [key, value] of Object.entries(args)) {
-        list.append(element("li", key.replaceAll("_", " ") + " · " + (value ?? "clear")));
+        if (key.endsWith("_id") || key === "task_name") continue;
+        const label = key.replaceAll("_", " ");
+        const prior = display.before && Object.hasOwn(display.before, key);
+        list.append(element("li", prior
+          ? label + "\nBefore · " + readable(display.before[key]) + "\nAfter · " + readable(value)
+          : label + " · " + readable(value), "approval-diff"));
       }
     }
-    card.append(list);
+    if (list.children.length) card.append(list);
     if (approval.result?.message) card.append(element("p", approval.result.message, "help"));
     if (approval.status === "pending") {
       const actions = element("div", "", "actions");
@@ -167,7 +183,8 @@ function setupAssistant(form) {
                               (result.status ? " · " + result.status : "") + (result.mode ? " · " + result.mode : "")));
       }
       if (event.kind === "context") {
-        traces.append(element("li", "Saved memory IDs supplied · " + (detail.memory_ids?.join(", ") || "none")));
+        traces.append(element("li", detail.used_saved_memory || detail.memory_ids?.length
+          ? "Saved memory supplied" : "No saved memory supplied"));
       }
       if (event.kind === "model_response") {
         traces.append(element("li", "Model responded · " + detail.model + " · " + detail.reason));
@@ -182,15 +199,17 @@ function setupAssistant(form) {
       for (const source of result.sources || []) sources.set(source.id, source);
       if (result.memory_id && result.status === "saved") {
         const receipt = element("div", "", "receipt");
-        receipt.append(element("span", "Memory saved · " + result.category.replaceAll("_"," ") + " · " + result.scope),
+        receipt.append(element("span", "Memory saved · " + result.category.replaceAll("_"," ") + " · " + readable(result.target || result.scope) +
+          (result.value ? " · " + readable(result.value) : "")),
                        undoForm(result));
         area.append(receipt);
       }
-      if (detail.name === "save_memory" && result.message && result.status !== "unchanged") {
-        area.append(element("small", result.message));
+      if (detail.name === "save_memory" && result.message) {
+        area.append(element("small", readable(result.message)));
       }
       for (const record of result.records || []) {
-        area.append(element("div", "Verified record · " + record.title, "receipt"));
+        area.append(element("div", (result.status === "deleted" ? "Deleted" : "Verified record") + " · " + readable(record.title) +
+          (result.target ? " · " + readable(result.target) : ""), "receipt"));
       }
       if (result.plan) {
         const plan = element("details");
@@ -209,10 +228,19 @@ function setupAssistant(form) {
     for (const approval of data.approvals || []) area.append(approvalCard(approval,refresh));
     if (sources.size) {
       const list = element("ul");
-      for (const source of sources.values()) list.append(element("li", source.title + " · " + source.locator + " · " + source.id));
+      for (const source of sources.values()) {
+        const label = readable(source.title + " · " + source.locator + (source.project ? " · " + source.project : ""));
+        const item = element("li");
+        if (source.href?.startsWith("/knowledge")) {
+          const link = element("a", label);
+          link.href = source.href;
+          item.append(link);
+        } else item.textContent = label;
+        list.append(item);
+      }
       details.append(list);
     }
-    if (data.id) details.append(element("small", data.status + " · " + data.model_calls + " model calls"));
+    if (data.id) details.append(element("small", data.status + (data.mode ? " · " + data.mode : "") + " · " + data.model_calls + " model calls"));
     if (traces.children.length) details.append(traces);
     if (data.status === "running" && data.id) {
       const recover = element("button", "Check interrupted turn");
@@ -276,16 +304,35 @@ function setupAssistant(form) {
       }
     });
     placeholder.append(load);
+    if (placeholder.dataset.review === "yes") load.click();
   }
+
+  function syncTitle(id, title) {
+    const list = document.querySelector("#chat-list");
+    if (!list || !title) return;
+    let link = [...list.querySelectorAll("[data-chat-id]")].find(item => item.dataset.chatId === id);
+    if (!link && !archived) {
+      link = element("a", "", "side-link selected");
+      link.dataset.chatId = id;
+      link.href = "/assistant?chat=" + encodeURIComponent(id);
+      list.querySelector("p.help")?.remove();
+      list.prepend(link);
+    }
+    if (link) {
+      link.textContent = readable(title);
+      const editor = document.querySelector(".header-menu input[name=title]");
+      if (editor && document.activeElement !== editor) editor.value = title;
+    }
+  }
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (send.disabled || !field.value.trim()) return;
     const text = field.value.trim();
-    const mode = form.elements.mode.value;
-    const allowAuto = !temporary && mode === "act" && Boolean(form.elements.allow_auto?.checked);
-    const requestId = repeat && repeat.text === text && repeat.mode === mode && repeat.allowAuto === allowAuto
+    const allowAuto = !temporary && Boolean(form.elements.allow_auto?.checked);
+    const requestId = repeat && repeat.text === text && repeat.allowAuto === allowAuto
       ? repeat.id : crypto.randomUUID();
-    repeat = {text, mode, allowAuto, id: requestId};
+    repeat = {text, allowAuto, id: requestId};
     busy = true;
     updateControls();
     const userMessage = message("user",text);
@@ -293,7 +340,7 @@ function setupAssistant(form) {
     feedback.textContent = "Groq is working…";
     try {
       const data = await api("/api/turns", {conversation_id: temporary ? null : thread,
-        project_id: form.dataset.project || null, request_id: requestId, mode, temporary,
+        project_id: form.dataset.project || null, request_id: requestId, temporary,
         allow_auto: allowAuto, message: text, temporary_history: temporary ? previousTemporary : []});
       const answer = message("assistant",data.text || "The turn was interrupted. Review recorded actions.",
                              data.html);
@@ -306,6 +353,12 @@ function setupAssistant(form) {
       } else if (data.conversation_id) {
         thread = data.conversation_id;
         window.history.replaceState(null,"","/assistant?chat=" + encodeURIComponent(thread));
+        syncTitle(thread, data.title);
+        if (data.title_pending && data.status === "completed") {
+          const identity = thread;
+          api("/api/conversations/" + encodeURIComponent(identity) + "/title", {})
+            .then(result => syncTitle(identity, result.title)).catch(() => {});
+        }
       }
       if (field.value.trim() === text) field.value = "";
       if (form.elements.allow_auto) form.elements.allow_auto.checked = false;
@@ -322,7 +375,10 @@ function setupAssistant(form) {
     }
   });
   field.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") form.requestSubmit();
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
+        (event.shiftKey && !event.ctrlKey && !event.metaKey)) return;
+    event.preventDefault();
+    if (!send.disabled && !event.repeat) form.requestSubmit();
   });
   scrollLatest();
   updateControls();

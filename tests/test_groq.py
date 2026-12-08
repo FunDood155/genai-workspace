@@ -13,7 +13,7 @@ from workspace import agent, knowledge
 from workspace.db import transaction
 from workspace.model_router import GENERATION_MODELS, HEAVY_MODEL, LIGHT_MODELS, Route, route_turn
 from workspace.models import Turn
-from workspace.provider import DIMENSION, GROQ_CHAT_URL, GeminiEmbeddings, Groq, ModelUnavailable, ProviderError
+from workspace.provider import DIMENSION, GROQ_CHAT_URL, GeminiEmbeddings, Groq, InvalidToolRequest, ModelUnavailable, ProviderError
 from workspace.quota import allowed
 
 
@@ -118,7 +118,7 @@ def test_native_wire_and_continuation(model, monkeypatch):
     (httpx.Response(400, json={"error": {"message": f"Feature not supported by {LIGHT_MODELS[1]}"}}),
      ProviderError, "could not process"),
     (httpx.Response(400, json={"error": {"code": "tool_use_failed", "failed_generation": "synthetic secret"}}),
-     ProviderError, "invalid tool request"),
+     InvalidToolRequest, "invalid tool request"),
     (httpx.Response(429, text="synthetic secret"), ProviderError, "rate limit"),
     (httpx.Response(503, text="synthetic secret"), ProviderError, "temporarily unavailable"),
     (httpx.ReadTimeout("synthetic secret"), ProviderError, "timed out"),
@@ -219,7 +219,7 @@ def test_real_adapter_run_serial_tools_keyword_fallback_and_safe_failure(app, si
         httpx.Response(200, json=completion(calls=[
             tool_call("search_knowledge", {"query": "session"}, "search"),
             tool_call("create_tasks", {"tasks": [{"title": "Migration check"}]}, "create"),
-            tool_call("create_project", {}, "unknown"),
+            tool_call("unsupported_change", {}, "unknown"),
             bad,
         ])),
         httpx.Response(404, json={"error": {"code": "model_not_found"}}),
@@ -239,7 +239,7 @@ def test_real_adapter_run_serial_tools_keyword_fallback_and_safe_failure(app, si
     assert [json.loads(request.content)["model"] for request in requests] == [initial, qwen, qwen]
     tool_messages = json.loads(requests[2].content)["messages"][-4:]
     assert [item["tool_call_id"] for item in tool_messages] == ["search", "create", "unknown", "bad"]
-    assert [item["name"] for item in tool_messages] == ["search_knowledge", "create_tasks", "create_project", "create_tasks"]
+    assert [item["name"] for item in tool_messages] == ["search_knowledge", "create_tasks", "unsupported_change", "create_tasks"]
     search, create, unknown, malformed = [json.loads(item["content"])["result"] for item in tool_messages]
     assert search["mode"] == "keyword" and "optional Gemini" in search["fallback"]
     assert search["passages"][0]["title"] == "Synthetic.txt"

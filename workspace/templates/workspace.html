@@ -12,19 +12,14 @@
 <aside class="sidebar" id="workspace-sidebar">
 <a class="wordmark" href="{{ url_for('pages.today') }}">GenAI Workspace</a>
 {% if page == 'assistant' %}
-<div class="sidebar-section">
-<label for="chat-scope">Conversation scope</label>
-<form class="stack" method="get" action="{{ url_for('pages.assistant') }}">
-<select id="chat-scope" name="project">{{ scope_options(projects,scope) }}</select>
-<button>Switch scope</button>
-</form>
-</div>
+{% if selected %}<div class="sidebar-section"><p class="help">Project context · {{ selected.title }}</p>
+<a href="{{ url_for('pages.assistant') }}">Global assistant</a></div>{% endif %}
 <div class="sidebar-section"><div class="split"><h2>Conversations</h2>
 <a href="{{ url_for('pages.assistant',project=scope,archived=0 if archived else 1) }}">{{ 'Active' if archived else 'Archived' }}</a></div>
 <form method="post" action="{{ url_for('pages.create_chat') }}">
 {{ token(csrf) }}<input type="hidden" name="project_id" value="{{ scope or '' }}"><button class="full">+ New conversation</button>
 </form>
-{% for chat in threads %}<a class="side-link {{ 'selected' if thread and thread.id == chat.id }}" href="{{ url_for('pages.assistant',chat=chat.id) }}">{{ chat.title }}</a>{% else %}<p class="help">No {{ 'archived' if archived else 'active' }} conversations.</p>{% endfor %}
+<div id="chat-list">{% for chat in threads %}<a data-chat-id="{{ chat.id }}" class="side-link {{ 'selected' if thread and thread.id == chat.id }}" href="{{ url_for('pages.assistant',chat=chat.id) }}">{{ chat.title }}</a>{% else %}<p class="help">No {{ 'archived' if archived else 'active' }} conversations.</p>{% endfor %}</div>
 </div>
 {% else %}
 <div class="sidebar-section">
@@ -147,7 +142,12 @@
 <label>Timezone<input name="timezone" value="{{ settings.timezone }}" required maxlength="70" placeholder="Asia/Kolkata"></label>
 </div><p class="help">{{ user.email }}</p></section>
 <section class="card"><h2>AI and privacy</h2>
-<p class="help">{{ 'The Groq assistant is available.' if ai_server else 'The Groq assistant is unavailable. Check the server AI switch and key.' }} Usage today: {{ usage }} of {{ cap }} provider requests. Resets at midnight UTC.</p>
+<p class="help">{{ 'The Groq assistant is available.' if ai_server else 'The Groq assistant is unavailable. Check the server AI switch and key.' }} </p>
+<p class="help">{{ usage.used }} of {{ usage.personal_cap }} account requests used. {{ usage.remaining }} available under the daily application caps. Daily reset {{ usage.reset }}.</p>
+<p class="help">Workspace limits: {{ usage.app_used }} of {{ usage.app_cap }} daily requests used, with up to {{ usage.minute_cap }} per minute. Groq and Gemini have separate provider limits.</p>
+{% if usage.models %}<details><summary>Today's requests by model</summary><ul>
+{% for entry in usage.models %}<li>{{ entry.model }} · {{ entry.purpose }} · {{ entry.used }}</li>{% endfor %}
+</ul><p class="help">These are recorded attempts. Provider remaining quota is unknown.</p></details>{% endif %}
 <label class="checkline"><input type="checkbox" name="ai_allowed" value="yes" {% if settings.ai_allowed %}checked{% endif %}> Allow AI processing for the Groq assistant and optional Gemini embeddings</label>
 <label class="checkline"><input type="checkbox" name="share_context" value="yes" {% if settings.share_context %}checked{% endif %}> Allow Groq to use relevant saved messages and records, and Gemini to process text for embeddings when configured</label>
 <p class="help">Temporary chat still sends messages to Groq. Google may use free-tier embedding submissions to improve its products.</p></section>
@@ -157,7 +157,7 @@
 <p class="help">Automatic capture is opt-in. Rule changes and conflicting decisions require review. You can undo or delete saved memory.</p></section>
 <section class="card"><h2>Agent permissions</h2>
 <label>Business writes<select name="action_policy"><option value="approval">Always request approval</option><option value="low_risk" {% if settings.action_policy == 'low_risk' %}selected{% endif %}>Allow explicit low-risk creates when enabled for the turn</option></select></label>
-<p class="help">Act mode can propose task and note changes. Approval applies only to the listed changes and expires in 15 minutes.</p></section>
+<p class="help">The assistant can propose exact workspace changes. Approval applies only to the listed changes and expires in 15 minutes.</p></section>
 <div><button class="primary">Save settings</button></div></form>
 {% endif %}
 </div></div>

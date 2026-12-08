@@ -15,11 +15,11 @@ SENSITIVE = re.compile(
 TENTATIVE = re.compile(r"\b(maybe|might|hypothetical|for example|suppose|what if|considering|tentative)\b", re.I)
 CUES = {
     "personal_information": r"\b(my name is|call me|i go by)\b",
-    "personal_preference": r"\b(i (now )?(like|prefer|love|dislike|enjoy)|my preference)\b",
+    "personal_preference": r"\b(i (now )?(like|prefer|love|dislike|enjoy)|my (?:preference|favou?rite|preferred))\b",
     "general_instruction": r"\b(always|please|from now on|keep|explain|use|avoid)\b",
-    "project_memory": r"\b(uses?|is|are|runs?|built|has|have)\b",
+    "project_memory": r"\b(uses?|is|are|runs?|built|has|have|finished|completed|progress)\b",
     "project_instruction": r"\b(always|please|from now on|prefer|keep|use|avoid|must)\b",
-    "project_decision": r"\b(confirmed|confirm|decided|approved|we chose|we will use|decision)\b",
+    "project_decision": r"\b(confirmed|confirm|decided|approved|we chose|we will use|decision|instead of|replace|switch(?:ed)? from)\b",
     "project_workflow": r"\b(workflow|process|first|before|then)\b",
 }
 
@@ -40,25 +40,64 @@ def active(db, project, category, key, lock=False):
                    and m.normalized_key=%s""" + suffix, (project, category, key))
 
 
+def normalized_text(value):
+    return " ".join(unicodedata.normalize("NFKC", value).translate(str.maketrans(
+        {"’": "'", "–": "-", "—": "-", "：": ":"})).casefold().split())
+
+
 def capture_guard(data: Capture, message, project):
-    evidence = data.evidence.casefold()
-    if data.intent in {"tentative", "ambiguous"} or evidence not in message.casefold():
+    evidence, source = normalized_text(data.evidence), normalized_text(message)
+    if data.intent in {"tentative", "ambiguous"} or evidence not in source:
         return "Capture needs a clear statement in your current message."
-    if (SENSITIVE.search(message) or SENSITIVE.search(data.key + " " + data.value)
-            or TENTATIVE.search(message) or "?" in evidence or "?" in message):
+    if (SENSITIVE.search(evidence) or SENSITIVE.search(data.key + " " + data.value)
+            or TENTATIVE.search(evidence) or "?" in evidence):
         return "Skipped sensitive, tentative or question-like content."
-    if re.search(r"^\s*(summarize|translate|quote|rewrite|classify|analyze)\b", message, re.I):
+    position = source.index(evidence)
+    prefix = source[:position]
+    suffix = source[position + len(evidence):]
+    raw_match = re.search(r"\s+".join(re.escape(part) for part in data.evidence.split()), message, re.I)
+    quoted_block = raw_match and message[:raw_match.start()].rsplit("\n", 1)[-1].lstrip().startswith(">")
+    clause = re.split(r"[?;.!]", prefix)[-1]
+    if re.search(r"^\s*(summarize|translate|quote|rewrite|classify|analyze)\b", source) or re.search(
+            r"\b(summarize|translate|quote|rewrite|classify|analyze|pretend|hypothetical|maybe|suppose|what if|for example)\b", clause):
         return "Quoted or transformed text is not an explicit user preference or fact."
-    if any(mark + evidence in message.casefold() for mark in ('"', '“', '`')):
+    if (quoted_block or any(prefix.count(mark) % 2 for mark in ('"', '`'))
+            or prefix.count("“") > prefix.count("”") or prefix.endswith("'") and suffix.startswith("'")):
         return "Quoted content is not an explicit user preference or fact."
-    if data.value.casefold() not in evidence or not re.search(CUES[data.category], evidence, re.I):
+    if normalized_text(data.value) not in evidence or not re.search(CUES[data.category], evidence):
         return "Capture needs a verbatim value and an explicit statement of this type."
     if project is None and data.category not in GLOBAL:
         return "Select the relevant project before saving project memory."
-    if data.category in GLOBAL and re.search(r"\b(this project|for the project|for this project)\b",
-                                              evidence, re.I):
+    if data.category in GLOBAL and re.search(r"\b(this project|for the project|for this project)\b", evidence):
         return "Clarify whether this guidance is global or project-specific."
     return None
+
+
+def capture_topic(db, project, data):
+    key = normalize(data.key)
+    prior = active(db, project, data.category, key)
+    if data.intent not in {"correction", "material_change"}:
+        return key, prior
+
+    evidence = normalized_text(data.evidence)
+    words = set(re.findall(r"[^\W_]+", evidence))
+    generic = {"project", "personal", "general", "preference", "decision", "memory", "instruction"}
+
+    def matches_evidence(row):
+        topics = set(row["normalized_key"].split("_")) - generic
+        old_value = normalized_text(row["value"])
+        prior_mentioned = old_value != normalized_text(data.value) and re.search(
+            r"(?<!\w)" + re.escape(old_value) + r"(?!\w)", evidence)
+        return bool(prior_mentioned or topics & words)
+
+    if prior:
+        if normalized_text(prior["value"]) == normalized_text(data.value) or matches_evidence(prior):
+            return key, prior
+        raise Conflict("Name the existing memory topic or its previous value before correcting it.")
+    matches = [row for row in list_memory(db, project, categories=[data.category]) if matches_evidence(row)]
+    if len(matches) > 1:
+        raise Conflict("Several saved memories match this correction. Name the exact topic.")
+    return (matches[0]["normalized_key"], matches[0]) if matches else (key, None)
 
 
 def needs_review(data, prior):
@@ -123,9 +162,18 @@ def list_memory(db, scope, query="", all_scopes=False, categories=None):
                   order by r.created_at desc limit 100""", (all_scopes, scope, categories, query, query))
 
 
-def context(db, scope, prompt, use_memory):
+def context(db, scope, prompt, use_memory, *, search=False, across=False):
     if not use_memory:
         return []
+    if search:
+        return db.all("""select m.id,m.category,m.normalized_key,m.project_id,r.value,p.title as project
+            from memories m join memory_revisions r on r.memory_id=m.id and r.revision=m.current_revision
+            left join projects p on p.id=m.project_id
+            where (m.project_id is null or m.project_id=%s
+                 or (%s and not p.private_memory and m.category in ('project_memory','project_decision')))
+              and (%s='' or strpos(lower(replace(m.normalized_key,'_',' ')||' '||r.value),lower(%s))>0
+                   or to_tsvector('english',replace(m.normalized_key,'_',' ')||' '||r.value) @@ plainto_tsquery('english',%s))
+            order by r.created_at desc,m.id limit 15""", (scope,across,prompt,prompt,prompt))
     instructions = db.all("""select m.id,m.category,m.normalized_key,r.value
                        from memories m join memory_revisions r on r.memory_id=m.id and r.revision=m.current_revision
                        where (m.project_id is null and m.category='general_instruction')

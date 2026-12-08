@@ -3,12 +3,13 @@
 {% if not messages %}<section id="chat-empty" class="chat-empty">
 <span class="brand-mark">{{ icon('spark') }}</span>
 <h2>What are you working on?</h2>
-<p>{{ selected.title if selected else 'Global scope' }} · Discuss ideas, plan the next steps, or act on approved changes.</p>
+<p>Discuss ideas, plan the next steps, or ask for a workspace change.</p>
 </section>{% endif %}
+{% for run in older_approvals %}<section class="run-placeholder" data-run="{{ run.id }}" data-review="yes"></section>{% endfor %}
 {% for item in messages %}
 <article class="message {{ item.role }}"><small>{{ 'You' if item.role == 'user' else 'Assistant' }}</small>
 <div class="markdown">{{ item.body|markdown if item.role == 'assistant' else item.body }}</div>
-{% if item.run_id %}<div class="run-placeholder" data-run="{{ item.run_id }}"></div>{% endif %}</article>
+{% if item.run_id %}<div class="run-placeholder" data-run="{{ item.run_id }}" {% if item.has_approvals %}data-review="yes"{% endif %}></div>{% endif %}</article>
 {% endfor %}
 </div></div>
 <div class="composer-wrap">
@@ -21,11 +22,10 @@
 <label class="visually-hidden" for="message-input">Message</label>
 <textarea id="message-input" name="message" maxlength="12000" rows="3" placeholder="Message GenAI Workspace" required>{{ prefill }}</textarea>
 <div class="composer-actions">
-<fieldset class="mode-picker"><legend class="visually-hidden">Assistant mode</legend>
-{% for m in ['Discuss','Plan','Act'] %}<label><input type="radio" name="mode" value="{{ m|lower }}" {% if (prefill and m == 'Plan') or (not prefill and m == 'Discuss') %}checked{% endif %}><span>{{ m }}</span></label>{% endfor %}
-</fieldset>
-{% if auto_policy == 'low_risk' %}<label class="checkline" id="auto-option" hidden><input name="allow_auto" type="checkbox"> Allow explicit creates this turn</label>{% endif %}
-<button class="primary" id="send-button" {% if ai_notice or thread and thread.archived %}disabled{% endif %}>Send <span aria-hidden="true">↑</span></button>
+{% if auto_policy == 'low_risk' %}<label class="checkline" id="auto-option"><input name="allow_auto" type="checkbox"> Allow exact low-risk creates this turn</label>{% endif %}
+<span class="help composer-hint">Shift+Enter for a new line</span>
+<button class="primary send-button" id="send-button" type="submit" aria-label="Send" title="Send"
+        {% if ai_notice or thread and thread.archived %}disabled{% endif %}>{{ icon('arrow-up') }}</button>
 </div>
 <p id="chat-feedback" class="help" role="status"></p>
 </form>

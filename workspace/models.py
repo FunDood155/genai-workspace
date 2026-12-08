@@ -66,7 +66,7 @@ class Turn(Input):
     conversation_id: UUID | None = None
     project_id: UUID | None = None
     request_id: UUID
-    mode: Mode
+    mode: Mode | None = None
     temporary: bool = False
     allow_auto: bool = False
     message: Body
@@ -106,7 +106,9 @@ class TaskBatch(Input):
 
 
 class TaskUpdate(Input):
-    task_id: UUID
+    task_id: UUID | None = None
+    task_name: Title | None = None
+    extend_by_days: int | None = Field(None, ge=1, le=365)
     status: Literal["todo", "doing", "done"] | None = None
     priority: Literal["low", "normal", "high"] | None = None
     title: Title | None = None
@@ -116,3 +118,37 @@ class TaskUpdate(Input):
 class NewChat(Input):
     title: Title = "New conversation"
     project_id: UUID | None = None
+
+
+class NamedTarget(Input):
+    name: Title
+
+
+class ListRecords(Input):
+    query: Query | None = None
+
+
+class ProjectPatch(Input):
+    title: Title | None = None
+    description: Annotated[str, StringConstraints(max_length=5000)] | None = None
+    status: Literal["active", "paused", "completed", "archived"] | None = None
+    due: date | None = None
+
+
+class NotePatch(NamedTarget):
+    title: Title | None = None
+    body: Body | None = None
+
+
+class DocumentPatch(NamedTarget):
+    title: Title | None = None
+    text: Body | None = None
+
+
+class DocumentText(Input):
+    title: Title
+    text: Body
+
+
+class CaptureBatch(Input):
+    items: list[Capture] = Field(min_length=1, max_length=5)

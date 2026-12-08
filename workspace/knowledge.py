@@ -71,6 +71,30 @@ def upload(db, scope, filename, raw):
     return doc
 
 
+
+def upload_text(db, scope, title, text):
+    row = upload(db, scope, "assistant.txt", text.encode())
+    return db.update("documents", row["id"], title=title)
+
+
+def update_text(db, identity, title, text):
+    row = db.get("documents", identity, lock=True)
+    updates = {"title": title} if title is not None else {}
+    if text is not None:
+        raw = text.encode()
+        chunks = extract("assistant.txt", raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != row["digest"]:
+            duplicate = db.one("""select id from documents where project_id is not distinct from %s::uuid
+                                  and digest=%s and id<>%s""", (row["project_id"], digest, identity))
+            if duplicate:
+                raise Conflict("This exact text already exists in the selected scope.")
+            updates.update(digest=digest, status="pending")
+            db.execute("delete from chunks where document_id=%s", (identity,))
+            for ordinal, (locator, body) in enumerate(chunks):
+                db.insert("chunks", document_id=identity, ordinal=ordinal, locator=locator, body=body)
+    return db.update("documents", identity, **updates) if updates else row
+
 def index_document(actor, document_id, reset=False):
     with turn_lock(actor):
         with transaction(actor) as db:
@@ -140,10 +164,17 @@ def search(actor, scope, query, semantic=True, include_memory=False):
         return search_scoped(db, scope, query, *embedding, use_memory=include_memory and db.settings()["use_memory"])
 
 
-def search_scoped(db, scope, query, vector=None, fallback=None, use_memory=False):
+def search_scoped(db, scope, query, vector=None, fallback=None, use_memory=False, *, across=False):
     cutoff = current_app.config["RAG_MIN_SIMILARITY"]
     passages = []
-    if vector is not None:
+    if vector is not None and across:
+        passages = db.all("""select c.id,d.title,c.locator,c.body,coalesce(p.title,'Unassigned') as project,
+                               1-(c.embedding <=> %s::extensions.vector) as score
+                          from chunks c join documents d on d.id=c.document_id and d.owner_id=c.owner_id
+                          left join projects p on p.id=d.project_id
+                          where c.embedding_model=%s and 1-(c.embedding <=> %s::extensions.vector)>=%s
+                          order by score desc,c.id limit 4""", (vector, MODEL_VERSION, vector, cutoff))
+    elif vector is not None:
         passages = db.all("select * from public.search_passages(%s,%s::extensions.vector,%s::real)",
                           (scope, vector, cutoff))
     mode = "semantic"
@@ -151,12 +182,21 @@ def search_scoped(db, scope, query, vector=None, fallback=None, use_memory=False
         mode = "keyword"
         if vector is not None:
             fallback = "No indexed passage met the semantic cutoff."
-        passages = db.all("""select c.id,d.title,c.locator,c.body,
+        passages = db.all("""select c.id,d.title,c.locator,c.body,coalesce(p.title,'Unassigned') as project,
                           ts_rank(to_tsvector('english',c.body),websearch_to_tsquery('english',%s)) as score
                           from chunks c join documents d on d.id=c.document_id and d.owner_id=c.owner_id
-                          where d.project_id is not distinct from %s::uuid
+                          left join projects p on p.id=d.project_id
+                          where (%s or d.project_id is not distinct from %s::uuid)
                           and to_tsvector('english',c.body) @@ websearch_to_tsquery('english',%s)
-                          order by score desc,c.id limit 4""", (query, scope, query))
+                          order by score desc,c.id limit 4""", (query, across, scope, query))
+    if passages:
+        source_rows = db.all("""select c.id,c.document_id,d.project_id from chunks c
+            join documents d on d.id=c.document_id and d.owner_id=c.owner_id
+            where c.id=any(%s::uuid[])""", ([item["id"] for item in passages],))
+        for source in source_rows:
+            prefix = f'?project={source["project_id"]}' if source["project_id"] else ""
+            item = next(item for item in passages if item["id"] == source["id"])
+            item["href"] = f'/knowledge{prefix}#document-{source["document_id"]}'
     memories = []
     if use_memory and vector is not None:
         memories = db.all("""select m.id,m.category,m.normalized_key,r.value
