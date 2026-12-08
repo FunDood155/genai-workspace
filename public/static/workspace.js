@@ -33,6 +33,70 @@ function setupAssistant(form) {
   let thread = form.dataset.thread || null;
   let previousTemporary = [];
   let repeat = null;
+  const local = form.dataset.local === "yes";
+  const draftKey = "workspace-draft-" + form.dataset.draftOwner;
+  const signIn = document.querySelector("#chat-sign-in");
+
+  function remember(draft) {
+    if (!local || temporary) return;
+    try {
+      if (draft) sessionStorage.setItem(draftKey, JSON.stringify({...draft, thread,
+        project: form.dataset.project, expires: Date.now() + 3600000}));
+      else sessionStorage.removeItem(draftKey);
+    } catch (_) {
+      // Storage may be disabled by the browser.
+    }
+  }
+  if (local) {
+    try {
+      const draft = JSON.parse(sessionStorage.getItem(draftKey));
+      if (draft?.expires <= Date.now()) sessionStorage.removeItem(draftKey);
+      else if (draft && draft.thread === thread && draft.project === form.dataset.project) {
+        repeat = draft;
+        field.value = draft.text;
+        if (form.elements.allow_auto) form.elements.allow_auto.checked = draft.allowAuto;
+        feedback.textContent = "Draft restored. Send it to check the original request.";
+      }
+    } catch (_) {
+      // The composer remains usable even if storage is unavailable.
+    }
+  }
+
+  function apiError(message, status) {
+    const error = new Error(message || "Request failed.");
+    error.status = status;
+    return error;
+  }
+
+  async function streamTurn(body) {
+    const response = await fetch("/api/turns/stream", {
+      method: "POST", headers: {"X-CSRF-Token": csrf, "Content-Type": "application/json"},
+      body: JSON.stringify(body)
+    });
+    if (!response.ok) {
+      const data = await response.json();
+      throw apiError(data.error, response.status);
+    }
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    try {
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) throw new Error("The local turn connection closed.");
+        buffer += value;
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          const event = JSON.parse(line);
+          if (event.progress) feedback.textContent = event.progress;
+          if (event.error) throw apiError(event.error, event.status);
+          if (event.result) return event.result;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
 
   function element(tag, text, className) {
     const item = document.createElement(tag);
@@ -55,7 +119,7 @@ function setupAssistant(form) {
       body: JSON.stringify(body)
     });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Request failed.");
+    if (!response.ok) throw apiError(data.error, response.status);
     return data;
   }
   function enableTemporary() {
@@ -171,7 +235,7 @@ function setupAssistant(form) {
     const traces = element("ul");
     const sources = new Map();
     const events = data.events || [];
-    const response = events.find(event => event.kind === "model_response");
+    const response = events.findLast(event => event.kind === "model_response");
     const attempted = new Set();
     details.append(element("summary", data.id || events.some(event => event.kind === "model_attempt")
       ? "Execution details" : "Sources"));
@@ -187,7 +251,12 @@ function setupAssistant(form) {
           ? "Saved memory supplied" : "No saved memory supplied"));
       }
       if (event.kind === "model_response") {
-        traces.append(element("li", "Model responded · " + detail.model + " · " + detail.reason));
+        const timing = detail.total_duration === undefined ? "" : " · " +
+          (detail.total_duration / 1e9).toFixed(2) + "s total · " +
+          ((detail.load_duration || 0) / 1e9).toFixed(2) + "s load";
+        const counts = detail.eval_count === undefined ? "" :
+          " · " + (detail.prompt_eval_count || 0) + " prompt / " + detail.eval_count + " output tokens";
+        traces.append(element("li", "Model responded · " + detail.model + " · " + detail.reason + timing + counts));
       }
       if (event.kind === "model_attempt" && response?.detail.model !== detail.model &&
           !attempted.has(detail.model)) {
@@ -333,20 +402,29 @@ function setupAssistant(form) {
     const requestId = repeat && repeat.text === text && repeat.allowAuto === allowAuto
       ? repeat.id : crypto.randomUUID();
     repeat = {text, allowAuto, id: requestId};
+    remember(repeat);
+    signIn.hidden = true;
     busy = true;
     updateControls();
     const userMessage = message("user",text);
     scrollLatest();
-    feedback.textContent = "Groq is working…";
+    feedback.textContent = form.dataset.generation + " is working…";
     try {
-      const data = await api("/api/turns", {conversation_id: temporary ? null : thread,
+      const body = {conversation_id: temporary ? null : thread,
         project_id: form.dataset.project || null, request_id: requestId, temporary,
-        allow_auto: allowAuto, message: text, temporary_history: temporary ? previousTemporary : []});
-      const answer = message("assistant",data.text || "The turn was interrupted. Review recorded actions.",
-                             data.html);
-      const result = element("div");
-      answer.append(result);
-      renderRun(result,data);
+        allow_auto: allowAuto, message: text, temporary_history: temporary ? previousTemporary : []};
+      const data = await (local ? streamTurn(body) : api("/api/turns", body));
+      const existing = data.id && [...stream.querySelectorAll("[data-run]")].find(item => item.dataset.run === data.id);
+      if (existing) {
+        userMessage.remove();
+        renderRun(existing, data);
+      } else {
+        const answer = message("assistant",data.text || "The turn was interrupted. Review recorded actions.", data.html);
+        const result = element("div");
+        if (data.id) result.dataset.run = data.id;
+        answer.append(result);
+        renderRun(result,data);
+      }
       if (temporary) {
         previousTemporary.push({user: text.slice(0,3000), assistant: data.text.slice(0,3500)});
         previousTemporary = previousTemporary.slice(-8);
@@ -362,11 +440,13 @@ function setupAssistant(form) {
       }
       if (field.value.trim() === text) field.value = "";
       if (form.elements.allow_auto) form.elements.allow_auto.checked = false;
+      remember(null);
       repeat = null;
       feedback.textContent = data.status === "completed" ? "" : "Turn " + data.status + ".";
       scrollLatest();
     } catch (error) {
       userMessage.remove();
+      signIn.hidden = error.status !== 401;
       feedback.textContent = error.message + " Resend the same draft to check the original request.";
     } finally {
       busy = false;

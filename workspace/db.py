@@ -4,6 +4,8 @@ from flask import current_app
 from psycopg import sql
 from werkzeug.exceptions import Conflict, NotFound
 
+from .ollama import LOCAL_SLOT, local_mode
+
 PRIVATE = {"settings", "runs", "events", "approvals", "user_budget", "app_budget"}
 PUBLIC = {"projects", "tasks", "notes", "conversations", "messages", "documents", "chunks",
           "memories", "memory_revisions"}
@@ -40,6 +42,14 @@ def transaction(actor):
 
 @contextmanager
 def turn_lock(actor):
+    if local_mode(current_app.config):
+        if not LOCAL_SLOT.acquire(blocking=False):
+            raise Conflict("Local AI is busy. Wait for the current request to finish and retry.")
+        try:
+            yield
+        finally:
+            LOCAL_SLOT.release()
+        return
     # Leases have a separate bounded pool, so all admitted turns can still take work checkouts.
     # The transaction-scoped lock disappears on commit or rollback before the lease returns.
     with checkout("lease") as conn:

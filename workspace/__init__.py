@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests as PoolQueueFull
 from werkzeug.exceptions import HTTPException
 
-from . import auth
+from . import auth, ollama
 from .connections import init_connections
 from .provider import ProviderError
 
@@ -34,6 +34,15 @@ def create_app(overrides=None):
         DB_POOL_MAX_LIFETIME=max(1.0, float(os.environ.get("DB_POOL_MAX_LIFETIME", 600))),
         COOKIE_SECURE=boolean("COOKIE_SECURE", bool(os.getenv("VERCEL"))),
         AI_ENABLED=boolean("AI_ENABLED"), GROQ_API_KEY=os.environ.get("GROQ_API_KEY", "").strip(),
+        AI_PROVIDER=os.environ.get("AI_PROVIDER", "groq"),
+        EMBEDDING_PROVIDER=os.environ.get("EMBEDDING_PROVIDER", "gemini"),
+        OLLAMA_BASE_URL=os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        OLLAMA_MODEL=os.environ.get("OLLAMA_MODEL", ollama.CHAT_MODEL),
+        EMBEDDING_MODEL=os.environ.get("EMBEDDING_MODEL", ollama.EMBED_MODEL),
+        OLLAMA_NUM_CTX=int(os.environ.get("OLLAMA_NUM_CTX", 4096)),
+        OLLAMA_TIMEOUT=float(os.environ.get("OLLAMA_TIMEOUT", 120)),
+        OLLAMA_TURN_TIMEOUT=float(os.environ.get("OLLAMA_TURN_TIMEOUT", 240)),
+        OLLAMA_THINK=boolean("OLLAMA_THINK"),
         GEMINI_API_KEY=os.environ.get("GEMINI_API_KEY", "").strip(),
         AI_USER_DAILY_CAP=max(1, int(os.environ.get("AI_USER_DAILY_CAP", 80))),
         AI_APP_DAILY_CAP=max(1, int(os.environ.get("AI_APP_DAILY_CAP", 150))),
@@ -45,6 +54,7 @@ def create_app(overrides=None):
         MAX_CONTENT_LENGTH=2 * 1024 * 1024 + 32768, MAX_FORM_PARTS=30, MAX_FORM_MEMORY_SIZE=65536,
     )
     app.config.update(overrides or {})
+    ollama.validate(app.config)
     init_connections(app)
     from .views import pages
     app.register_blueprint(pages)

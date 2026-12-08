@@ -32,12 +32,12 @@
 </div></section>
 <section class="section"><h2>Documents</h2>
 <div class="rows">
-{% for doc in documents %}<details class="row" id="document-{{ doc.id }}"><summary><strong>{{ doc.title }}</strong><span class="row-meta">{{ doc.indexed }}/{{ doc.passages }} passages · {{ doc.status }}</span></summary>
+{% for doc in documents %}<details class="row" id="document-{{ doc.id }}"><summary><strong>{{ doc.title }}</strong><span class="row-meta">{{ doc.indexed }}/{{ doc.passages }} passages{% if embedding_provider != "none" %} · {{ "Nomic" if embedding_provider == "ollama" else "Gemini" }} · {{ doc.status }}{% endif %}</span></summary>
 <div class="row-body">
 <form class="inline" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
 {{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}">
-<button name="action" value="{{ 'reset' if doc.status == 'ready' else 'index' }}">
-{{ 'Reindex' if doc.status == 'ready' else 'Continue indexing' if doc.indexed or doc.status == 'failed' else 'Index with Gemini' }}</button>
+<button {% if embedding_provider == "none" %}disabled{% endif %} name="action" value="{{ 'reset' if doc.status == 'ready' else 'index' }}">
+{{ 'Reindex' if doc.status == 'ready' else 'Continue indexing' if doc.indexed or doc.status == 'failed' else ('Index with Nomic' if embedding_provider == 'ollama' else 'Index with Gemini') }}</button>
 </form>
 <form class="inline danger-form" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
 {{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}"><input type="hidden" name="action" value="delete">

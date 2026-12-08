@@ -2,16 +2,23 @@
 import re
 
 ACTION = re.compile(
-    r"(?:^|[;.!?]\s*|\b(?:and then|then|and|to)\s+)(?:(?:please|(?:can|could|would|will) you|"
+    r"(?:^|[;.!?:,]\s*|\b(?:and then|then|and|also|to)\s+)(?:(?:please|(?:can|could|would|will) you|"
     r"i want you to)\s+)*(create|add|make|save|write|import|rename|update|edit|change|extend|"
-    r"move|mark|complete|delete|remove|archive|restore|revise|propose|set)\b", re.I
+    r"move|mark|complete|delete|remove|archive|restore|revise|propose|set|forget)\b", re.I
 )
 CREATE = {"create", "add", "make", "save", "write", "import", "propose"}
 PATCH = {"rename", "update", "edit", "change", "extend", "move", "mark", "complete", "archive", "restore", "revise", "set"}
 DELETE = {"delete", "remove"}
 PLANNING = re.compile(r"\b(plan|roadmap|milestones|break down|strategy)\b", re.I)
 HYPOTHETICAL = re.compile(r"\b(what if|suppose|hypothetical(?:ly)?|for example|how (?:can|do|should|could|would) (?:i|we|you)|(?:should|shall) (?:i|we|you)|would (?:it|i|we)|can i|thinking (?:of|about)|teach me|show me how|how to (?:create|add|update|delete|edit|save|archive|rename))\b", re.I)
-READ_ONLY = re.compile(r"\b(read.only|plan only|just (?:plan|discuss|explain)|do not (?:make|change|create|update|delete|save|execute)|without (?:making|changing|creating|saving|executing)|don't (?:make|change|create|update|delete|save|execute))\b", re.I)
+READ_ONLY = re.compile(r"\b(read.only|plan only|just (?:plan|discuss|explain)|"
+                       r"do not (?:make (?:any )?changes|write|execute)|"
+                       r"don't (?:make (?:any )?changes|write|execute)|"
+                       r"without (?:making (?:any )?changes|executing))\b", re.I)
+QUOTED = re.compile(r'(?s:```.*?(?:```|\Z))|["“][^"”]*["”]|`[^`]*`')
+NO_DUPLICATE_CREATES = re.compile(r"\b(?:without (?:creating|adding|making)|"
+                                  r"(?:do not|don't) (?:create|add|make)) (?:any )?duplicate\b", re.I)
+NEGATED_CLAUSE = re.compile(r"\b(?:without|do not|don't|never|avoid|no need to|instead of|rather than)\b", re.I)
 CONFIRM = re.compile(r"^(?:(?:yes[, ]+)?(?:do it|go ahead|proceed|approve|confirm|yes|do that|do them)(?: please)?)[.!\s]*$", re.I)
 FOLLOW_PROJECT = re.compile(r"\b(this project|that project|same project|there|in it|its (?:tasks|notes|knowledge))\b", re.I)
 UNASSIGNED = re.compile(r"\b(unassigned|no project|outside any project)\b", re.I)
@@ -22,27 +29,42 @@ RECALL = re.compile(r"^(?:wt|what|which|who|how|why|where|when|do i|did i|do you
 
 
 def capture_intent(prompt, project=None):
-    for clause in CLAUSE.split(prompt):
+    for clause in CLAUSE.split(directive_text(prompt)):
         clause = clause.strip()
-        if clause and not clause.endswith("?") and not RECALL.match(clause) and not HYPOTHETICAL.search(clause):
+        if (clause and not clause.endswith("?") and not RECALL.match(clause)
+                and not HYPOTHETICAL.search(clause) and "forget" not in action_verbs(clause)):
             if CAPTURE.search(clause) or ((project or FOLLOW_PROJECT.search(clause)) and FACT.search(clause)):
                 return True
     return False
 
 
+def directive_text(prompt):
+    directive = QUOTED.sub(" quoted ", prompt)
+    return re.split(r"\b(?:using|with|following) (?:the )?(?:following )?(?:exact )?(?:text|content)\s*:",
+                    directive, maxsplit=1, flags=re.I)[0]
+
+
 def action_verbs(prompt):
-    clauses = re.split(r"(?<=[?;.!])\s+|\n+", prompt)
-    return {word.casefold() for clause in clauses if not HYPOTHETICAL.search(clause)
-            and not RECALL.match(clause.strip())
-            and not re.match(r"^(?:what|how|which|why|when|where|is|are|does|should)\b", clause, re.I)
-            for word in ACTION.findall(clause)}
+    directive = directive_text(prompt)
+    if READ_ONLY.search(directive) or HYPOTHETICAL.search(directive):
+        return set()
+    verbs = set()
+    for clause in re.split(r"(?<=[?;.!])\s+|\n+", directive):
+        clause = re.sub(r"^\s*(?:[-*•]\s+|\d+[.)]\s+)?", "", clause)
+        if RECALL.match(clause) and not re.search(r"\band (?:then )?(?:save|update|change|mark|import|rename|extend|add|create)\b", clause, re.I):
+            continue
+        requested = NEGATED_CLAUSE.split(clause, maxsplit=1)[0]
+        verbs.update(word.casefold() for word in ACTION.findall(requested))
+    if NO_DUPLICATE_CREATES.search(directive):
+        verbs -= {"create", "add", "make"}
+    return verbs
 
 
 def turn_mode(turn):
-    prompt = turn.message
+    prompt = directive_text(turn.message)
     if turn.mode == "plan" or PLANNING.search(prompt) and READ_ONLY.search(prompt):
         return "plan"
-    if not (turn.temporary or READ_ONLY.search(prompt)) and action_verbs(prompt):
+    if not turn.temporary and action_verbs(prompt):
         return "act"
     return "plan" if PLANNING.search(prompt) else "discuss"
 

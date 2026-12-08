@@ -1,6 +1,7 @@
 import re
 import unicodedata
 
+from psycopg import sql
 from werkzeug.exceptions import Conflict, UnprocessableEntity
 
 from .models import Capture, Memory
@@ -154,12 +155,15 @@ def undo(db, memory_id, revision):
 
 def list_memory(db, scope, query="", all_scopes=False, categories=None):
     categories = categories or sorted(GLOBAL | set(CUES))
-    return db.all("""select m.*,r.value,r.source_message_id,r.created_at as revision_at,
-                  case when r.embedding is null then 'Pending' else 'Indexed' end as index_status
+    from .knowledge import embedding_space
+
+    column, _, _ = embedding_space()
+    return db.all(sql.SQL("""select m.*,r.value,r.source_message_id,r.created_at as revision_at,
+                  case when r.{} is null then 'Pending' else 'Indexed' end as index_status
                   from memories m join memory_revisions r on r.memory_id=m.id and r.revision=m.current_revision
                   where (%s or m.project_id is not distinct from %s::uuid)
                   and m.category=any(%s) and (%s='' or strpos(lower(m.normalized_key||' '||r.value),lower(%s))>0)
-                  order by r.created_at desc limit 100""", (all_scopes, scope, categories, query, query))
+                  order by r.created_at desc limit 100""").format(sql.Identifier(column)), (all_scopes, scope, categories, query, query))
 
 
 def context(db, scope, prompt, use_memory, *, search=False, across=False):

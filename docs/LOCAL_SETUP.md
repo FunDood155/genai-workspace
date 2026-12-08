@@ -123,6 +123,60 @@ To roll back the Groq app release, restore the prior deployment or code and its 
 
 The global assistant requires the [Handoff 002 migration and release order](archive/002-global-assistant.md). The assistant uses automatic intent, while project-local chats remain available for private project memory. Hosted migration and deployment are separate actions.
 
+### Use local Ollama on Windows
+
+Run the commands in Git Bash from your checkout.
+
+```bash
+git fetch origin feat/003-local-ai-integration
+git switch --track origin/feat/003-local-ai-integration
+py -3.12 -m venv .venv
+source .venv/Scripts/activate
+python -m pip install -r requirements.txt
+if [ ! -f .env ]; then cp .env.example .env; fi
+ollama list
+```
+
+Open the Ollama desktop app and confirm its background service is running.
+`ollama list` should show `qwen3:4b-q4_K_M` and `nomic-embed-text:v1.5`.
+The workspace uses these installed tags directly.
+
+Use the local Supabase stack above for synthetic acceptance. With Docker Desktop running, start it and bring the local database up to the checked-out migrations.
+
+```bash
+npx --yes supabase@3.5.0 start
+npx --yes supabase@3.5.0 migration up --local
+npx --yes supabase@3.5.0 status
+```
+
+Use your existing restricted local backend connection or provision it using the local-only instructions above. Add a confirmed synthetic test user in local Studio. If you use a shared hosted database, have the database owner apply the reviewed Handoff 003 migration separately before enabling either Ollama provider. Retain the existing Supabase URL, publishable key, and restricted `workspace_backend` connection. Keep credentials private.
+
+Set these values in the checkout's `.env` and start a single Flask process.
+
+```dotenv
+AI_ENABLED=true
+AI_PROVIDER=ollama
+EMBEDDING_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen3:4b-q4_K_M
+EMBEDDING_MODEL=nomic-embed-text:v1.5
+OLLAMA_NUM_CTX=4096
+OLLAMA_THINK=false
+OLLAMA_TIMEOUT=120
+OLLAMA_TURN_TIMEOUT=240
+COOKIE_SECURE=false
+```
+
+```bash
+python app.py
+```
+
+Open [http://127.0.0.1:5000](http://127.0.0.1:5000), sign in, and enable AI processing in Settings. Turn on saved context and the memory options you want to test. All-local inference works with empty `GROQ_API_KEY` and `GEMINI_API_KEY`. The application still needs Supabase Auth and its database to work. Keep Ollama and Flask on loopback.
+
+In Knowledge, import a synthetic text document, choose **Index with Nomic**, then use **Continue indexing** until all passages are ready. Use **Index active memory** on an active revision to enable semantic retrieval for that memory. Try a paraphrase with **Semantic search** and inspect the source title and locator. Existing Gemini vectors have their own index state. Keyword search works with Ollama stopped or `EMBEDDING_PROVIDER=none`.
+
+To return to cloud inference, set `AI_PROVIDER=groq` and `EMBEDDING_PROVIDER=gemini`, restore the necessary private keys in the local config, and restart Flask. The three Groq routes resume automatically. Index documents and active memory revisions added or changed while using Nomic if you want those records to appear in Gemini semantic results. See the [Handoff 003 implementation notes](archive/003-local-ai-integration.md) for limits, migration and the Windows acceptance checklist.
+
 ### Run the test suite
 
 The offline cases run with `python -m pytest -q`. Set these additional variables for the isolated integration and browser tests. Use loopback URLs and the keys from the **local** Supabase status output.

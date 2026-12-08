@@ -1,12 +1,15 @@
 import hashlib
 from io import BytesIO
+from time import monotonic
 from pathlib import Path
 
 from flask import current_app
+from psycopg import sql
 from pypdf import PdfReader
 from werkzeug.exceptions import Conflict, HTTPException, UnprocessableEntity
 
 from .db import transaction, turn_lock
+from . import ollama
 from .provider import MODEL_VERSION, ProviderError, embedding_adapter, vector_param
 from .quota import allowed, reserve
 
@@ -95,38 +98,58 @@ def update_text(db, identity, title, text):
                 db.insert("chunks", document_id=identity, ordinal=ordinal, locator=locator, body=body)
     return db.update("documents", identity, **updates) if updates else row
 
+def embedding_space():
+    if current_app.config["EMBEDDING_PROVIDER"] == "ollama":
+        return "nomic_embedding", "nomic_embedding_model", ollama.MODEL_VERSION
+    return "embedding", "embedding_model", MODEL_VERSION
+
+
 def index_document(actor, document_id, reset=False):
-    with turn_lock(actor):
+    column, version_column, version = embedding_space()
+    hosted = column == "embedding"
+    config = current_app.config
+    deadline = monotonic() + (config["OLLAMA_TURN_TIMEOUT"] if not hosted else 49)
+    with turn_lock(actor), ollama.turn_deadline(deadline):
         with transaction(actor) as db:
             allowed(db.settings(), context=True, embedding=True)
-            doc = db.get("documents", document_id, lock=True)
+            doc = db.get("documents", document_id)
             db.scope(doc["project_id"], writable=True)
-            if reset:
-                db.execute("update chunks set embedding=null,embedding_model=null where document_id=%s",
-                           (document_id,))
-                db.update("documents", document_id, status="pending")
-            batch = db.all("""select id,body from chunks where document_id=%s and embedding is null
-                              order by ordinal limit %s""", (document_id, BATCH))
+            batch = db.all(sql.SQL("""select id,body from chunks where document_id=%s
+                and (%s or {} is distinct from %s) order by ordinal limit %s""").format(
+                sql.Identifier(version_column)), (document_id, reset, version, MAX_CHUNKS if reset else BATCH))
         if not batch:
             return "This document is already indexed."
+        indexed = []
+        adapter = embedding_adapter()
         try:
-            reserve(actor, context=True, embedding=True)
-            vectors = embedding_adapter().embed([row["body"] for row in batch], "RETRIEVAL_DOCUMENT")
-        except (ProviderError, HTTPException) as exc:
-            with transaction(actor) as db:
-                db.update("documents", document_id, status="failed")
-            return f"Indexing paused. {getattr(exc, 'description', str(exc))} Continue indexing to retry."
+            for start in range(0, len(batch), BATCH):
+                part = batch[start:start+BATCH]
+                if monotonic() >= deadline:
+                    raise ProviderError("Indexing reached its time limit.")
+                reserve(actor, context=True, embedding=True)
+                vectors = adapter.embed([row["body"] for row in part], "RETRIEVAL_DOCUMENT")
+                indexed.extend((row["id"], vector_param(vector)) for row, vector in zip(part, vectors, strict=True))
+        except (ProviderError, HTTPException, ValueError) as exc:
+            detail = getattr(exc, "description", str(exc)) if not isinstance(exc, ValueError) else "Incompatible embeddings."
+            return f"Indexing paused. {detail} Retry to continue. Existing embeddings were preserved."
+
         with transaction(actor) as db:
-            db.get("documents", document_id, lock=True)
-            for row, vector in zip(batch, vectors, strict=True):
-                db.update("chunks", row["id"], embedding=vector_param(vector), embedding_model=MODEL_VERSION)
-            remaining = db.one("select count(*) as total from chunks where document_id=%s and embedding is null",
-                               (document_id,))["total"]
-            db.update("documents", document_id, status="partial" if remaining else "ready")
+            current = db.get("documents", document_id, lock=True)
+            db.scope(current["project_id"], writable=True)
+            if current["digest"] != doc["digest"]:
+                raise Conflict("Document text changed during indexing. Retry on the current text.")
+            for identity, vector in indexed:
+                db.update("chunks", identity, **{column: vector, version_column: version})
+            remaining = db.one(sql.SQL("select count(*) as total from chunks where document_id=%s "
+                                      "and {} is distinct from %s").format(sql.Identifier(version_column)),
+                               (document_id, version))["total"]
+            if hosted:
+                db.update("documents", document_id, status="partial" if remaining else "ready")
         return f"Indexed {len(batch)} passages. {remaining} remain." if remaining else "Document indexing complete."
 
 
 def index_memory(actor, memory_id):
+    column, version_column, version = embedding_space()
     with turn_lock(actor):
         with transaction(actor) as db:
             allowed(db.settings(), context=True, embedding=True)
@@ -139,11 +162,12 @@ def index_memory(actor, memory_id):
         vector = embedding_adapter().embed([item["value"]], "RETRIEVAL_DOCUMENT")[0]
         with transaction(actor) as db:
             current = db.get("memories", memory_id, lock=True)
+            db.scope(current["project_id"], writable=True)
             if current["current_revision"] != revision:
                 raise Conflict("Memory changed during indexing. Retry on the active revision.")
-            db.execute("""update memory_revisions set embedding=%s,embedding_model=%s
-                          where memory_id=%s and revision=%s""",
-                       (vector_param(vector), MODEL_VERSION, memory_id, revision))
+            db.execute(sql.SQL("""update memory_revisions set {}=%s,{}=%s where memory_id=%s and revision=%s""").format(
+                sql.Identifier(column), sql.Identifier(version_column)),
+                (vector_param(vector), version, memory_id, revision))
 
 
 def embed_query(actor, query):
@@ -165,15 +189,19 @@ def search(actor, scope, query, semantic=True, include_memory=False):
 
 
 def search_scoped(db, scope, query, vector=None, fallback=None, use_memory=False, *, across=False):
+    column, version_column, version = embedding_space()
+    fields = {"vector": sql.Identifier(column), "version": sql.Identifier(version_column)}
     cutoff = current_app.config["RAG_MIN_SIMILARITY"]
     passages = []
-    if vector is not None and across:
-        passages = db.all("""select c.id,d.title,c.locator,c.body,coalesce(p.title,'Unassigned') as project,
-                               1-(c.embedding <=> %s::extensions.vector) as score
+    if vector is not None and (across or column != "embedding"):
+        passages = db.all(sql.SQL("""select c.id,d.title,c.locator,c.body,coalesce(p.title,'Unassigned') as project,
+                               1-(c.{vector} <=> %s::extensions.vector) as score
                           from chunks c join documents d on d.id=c.document_id and d.owner_id=c.owner_id
                           left join projects p on p.id=d.project_id
-                          where c.embedding_model=%s and 1-(c.embedding <=> %s::extensions.vector)>=%s
-                          order by score desc,c.id limit 4""", (vector, MODEL_VERSION, vector, cutoff))
+                          where (%s or d.project_id is not distinct from %s::uuid)
+                          and c.{vector} is not null and c.{version}=%s and 1-(c.{vector} <=> %s::extensions.vector)>=%s
+                          order by score desc,c.id limit 4""").format(**fields),
+                          (vector, across, scope, version, vector, cutoff))
     elif vector is not None:
         passages = db.all("select * from public.search_passages(%s,%s::extensions.vector,%s::real)",
                           (scope, vector, cutoff))
@@ -199,11 +227,14 @@ def search_scoped(db, scope, query, vector=None, fallback=None, use_memory=False
             item["href"] = f'/knowledge{prefix}#document-{source["document_id"]}'
     memories = []
     if use_memory and vector is not None:
-        memories = db.all("""select m.id,m.category,m.normalized_key,r.value
-                          from memories m join memory_revisions r on r.memory_id=m.id and r.revision=m.current_revision
+        memories = db.all(sql.SQL("""select m.id,m.category,m.normalized_key,r.value
+                          from memories m join memory_revisions r
+                            on r.owner_id=m.owner_id and r.memory_id=m.id and r.revision=m.current_revision
                           where (m.project_id is null or m.project_id=%s)
-                          and r.embedding_model=%s
-                          and 1-(r.embedding <=> %s::extensions.vector)>=%s
-                          order by r.embedding <=> %s::extensions.vector,m.id limit 4""",
-                          (scope, MODEL_VERSION, vector, cutoff, vector))
-    return {"mode": mode, "fallback": fallback, "passages": passages, "memories": memories}
+                          and r.{vector} is not null and r.{version}=%s and 1-(r.{vector} <=> %s::extensions.vector)>=%s
+                          order by r.{vector} <=> %s::extensions.vector,m.id limit 4""").format(**fields),
+                          (scope, version, vector, cutoff, vector))
+    result = {"mode": mode, "fallback": fallback, "passages": passages, "memories": memories}
+    if mode == "semantic" and column == "nomic_embedding":
+        result["embedding"] = "Nomic v1.5"
+    return result

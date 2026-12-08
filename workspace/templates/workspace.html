@@ -99,10 +99,10 @@
 <form class="filters" method="get">
 <label>Scope<select name="project">{{ scope_options(projects,scope) }}</select></label>
 <label class="grow">Search knowledge<input name="q" maxlength="500" value="{{ query }}" placeholder="Search notes, decisions and documents"></label>
-<button>Keyword search</button><button formaction="{{ url_for('pages.knowledge_search') }}" formmethod="post" name="csrf" value="{{ csrf }}">Semantic search</button>
+<button>Keyword search</button><button formaction="{{ url_for('pages.knowledge_search') }}" formmethod="post" name="csrf" value="{{ csrf }}" {% if embedding_provider == "none" %}disabled{% endif %}>Semantic search</button>
 </form>
 {% if results %}
-<section class="section"><h2>Search results</h2><p class="help">{{ results.mode|capitalize }} retrieval{% if results.fallback %} · {{ results.fallback }}{% endif %}</p>
+<section class="section"><h2>Search results</h2><p class="help">{{ results.mode|capitalize }} retrieval{% if results.embedding %} · {{ results.embedding }}{% endif %}{% if results.fallback %} · {{ results.fallback }}{% endif %}</p>
 <div class="rows">
 {% for item in results.passages %}<details class="row"><summary><strong>{{ item.title }}</strong><small>{{ item.locator }}</small></summary><div class="row-body"><p>{{ item.body }}</p><small>Source {{ item.id }}</small></div></details>{% endfor %}
 {% for item in records.notes + records.decisions if records %}<div class="row link-row"><span><strong>{{ item.title or item.normalized_key }}</strong><small>{{ item.body or item.value }}</small></span><small>{{ item.locator or ('Note' if item.title else 'Decision') }}</small></div>{% endfor %}
@@ -142,15 +142,23 @@
 <label>Timezone<input name="timezone" value="{{ settings.timezone }}" required maxlength="70" placeholder="Asia/Kolkata"></label>
 </div><p class="help">{{ user.email }}</p></section>
 <section class="card"><h2>AI and privacy</h2>
-<p class="help">{{ 'The Groq assistant is available.' if ai_server else 'The Groq assistant is unavailable. Check the server AI switch and key.' }} </p>
+<p class="help">{% if local_generation %}{{ 'The assistant uses local Ollama.' if ai_server else 'Local AI is disabled on this server.' }}{% else %}{{ 'The Groq assistant is available.' if ai_server else 'The Groq assistant is unavailable. Check the server AI switch and key.' }}{% endif %}</p>
+{% if local_generation or embedding_provider == 'ollama' %}
+<p class="help">Local Ollama uses no cloud inference allowance. These usage counts show attempts, including failed requests.</p>
+{% if usage.local %}<details><summary>Today's local requests</summary><ul>
+{% for entry in usage.local %}<li>{{ entry.model }} · {{ entry.purpose }} · {{ entry.used }}</li>{% endfor %}
+</ul></details>{% endif %}
+{% endif %}
+{% if not local_generation or embedding_provider == 'gemini' %}
 <p class="help">{{ usage.used }} of {{ usage.personal_cap }} account requests used. {{ usage.remaining }} available under the daily application caps. Daily reset {{ usage.reset }}.</p>
 <p class="help">Workspace limits: {{ usage.app_used }} of {{ usage.app_cap }} daily requests used, with up to {{ usage.minute_cap }} per minute. Groq and Gemini have separate provider limits.</p>
-{% if usage.models %}<details><summary>Today's requests by model</summary><ul>
+{% if usage.models %}<details><summary>Today's cloud requests by model</summary><ul>
 {% for entry in usage.models %}<li>{{ entry.model }} · {{ entry.purpose }} · {{ entry.used }}</li>{% endfor %}
 </ul><p class="help">These are recorded attempts. Provider remaining quota is unknown.</p></details>{% endif %}
-<label class="checkline"><input type="checkbox" name="ai_allowed" value="yes" {% if settings.ai_allowed %}checked{% endif %}> Allow AI processing for the Groq assistant and optional Gemini embeddings</label>
-<label class="checkline"><input type="checkbox" name="share_context" value="yes" {% if settings.share_context %}checked{% endif %}> Allow Groq to use relevant saved messages and records, and Gemini to process text for embeddings when configured</label>
-<p class="help">Temporary chat still sends messages to Groq. Google may use free-tier embedding submissions to improve its products.</p></section>
+{% endif %}
+<label class="checkline"><input type="checkbox" name="ai_allowed" value="yes" {% if settings.ai_allowed %}checked{% endif %}> Allow AI processing with the configured providers</label>
+<label class="checkline"><input type="checkbox" name="share_context" value="yes" {% if settings.share_context %}checked{% endif %}> Allow configured providers to process relevant saved messages and records</label>
+<p class="help">Temporary chat uses {{ 'local Ollama' if local_generation else 'Groq' }}.{% if embedding_provider == 'gemini' %} Google may use free-tier embedding submissions to improve its products.{% endif %}</p></section>
 <section class="card"><h2>Memory</h2>
 <label class="checkline"><input type="checkbox" name="auto_memory" value="yes" {% if settings.auto_memory %}checked{% endif %}> Automatically save explicit durable preferences and project facts</label>
 <label class="checkline"><input type="checkbox" name="use_memory" value="yes" {% if settings.use_memory %}checked{% endif %}> Use saved memory in assistant context</label>

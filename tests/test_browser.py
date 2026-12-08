@@ -101,3 +101,68 @@ def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
     finally:
         server.shutdown()
         process.join(timeout=5)
+
+
+@pytest.mark.browser
+def test_local_stream_reauth_restores_draft_and_request(app, accounts, ready):
+    import json
+    import httpx
+
+    from test_ollama import Chunks, frame, install, native, ndjson
+
+    calls, requests = [], []
+    def model(request):
+        calls.append(json.loads(request.content))
+        if calls[-1]["options"]["num_predict"] == 32:
+            return httpx.Response(200, content=ndjson(frame("Local draft recovery", done=True)))
+        return httpx.Response(200, stream=Chunks(ndjson(frame(
+            calls=[native("create_tasks", {"tasks": [{"title": "Recovered task"}]})], done=True))))
+
+    install(app, model)
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.getenv("M06_CHROMIUM"), args=["--no-sandbox"])
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.set_default_timeout(8000)
+            def authenticate(target):
+                target.get_by_label("Email").fill(accounts[0]["email"])
+                target.get_by_label("Password").fill(PASSWORD)
+                target.get_by_role("button", name="Sign in").click()
+                target.get_by_role("heading", name="Today", exact=True).wait_for()
+            page.goto(base + "/login")
+            authenticate(page)
+            page.goto(base + "/assistant")
+            page.on("request", lambda request: requests.append(request.post_data_json)
+                    if request.url.endswith("/api/turns/stream") else None)
+            box = page.get_by_role("textbox", name="Message", exact=True)
+            box.fill("Create a task: Recovered task")
+            page.context.clear_cookies(name="workspace_access")
+            box.press("Enter")
+            recovery = page.get_by_role("link", name="Sign in again")
+            recovery.wait_for()
+            assert box.input_value() == "Create a task: Recovered task" and not calls
+            with page.expect_popup() as popup:
+                recovery.click()
+            reauth = popup.value
+            authenticate(reauth)
+            reauth.close()
+            page.reload()
+            page.get_by_text("Draft restored.", exact=False).wait_for()
+            box.press("Enter")
+            page.get_by_role("button", name="Approve exact changes").wait_for()
+            assert requests[0]["request_id"] == requests[1]["request_id"]
+            assert page.get_by_text("It has not been applied.", exact=False).count() == 1
+            page.reload()
+            page.get_by_role("button", name="Approve exact changes").click()
+            page.get_by_text("Review task batch · approved").wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            browser.close()
+        with app.app_context(), transaction(ready) as db:
+            assert db.one("select count(*) as n from tasks where title='Recovered task'")["n"] == 1
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)

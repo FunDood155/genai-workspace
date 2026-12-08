@@ -15,8 +15,11 @@
 <div class="composer-wrap">
 <form id="composer" class="composer" data-thread="{{ thread.id if thread else '' }}"
       data-project="{{ scope or '' }}" data-archived="{{ 'yes' if thread and thread.archived else 'no' }}"
+      data-local="{{ 'yes' if local_stream else 'no' }}"
+      data-generation="{{ 'Ollama' if local_generation else 'Groq' }}"
+      data-draft-owner="{{ draft_owner }}"
       data-ai="{{ 'no' if ai_notice else 'yes' }}">
-<p id="temporary-note" class="help" hidden>Temporary chat stays on this page and sends messages to Groq. It cannot save memory, actions or traces. Provider requests still count toward limits.</p>
+<p id="temporary-note" class="help" hidden>Temporary chat stays on this page and uses {{ 'local Ollama' if local_generation else 'Groq' }}. It cannot save memory, actions or traces.{% if not local_generation %} Provider requests still count toward limits.{% endif %}</p>
 {% if ai_notice %}<p class="help" id="ai-notice">{{ ai_notice }} <a href="{{ url_for('pages.settings') }}">Settings</a></p>{% endif %}
 {% if thread and thread.archived %}<p class="help" id="archived-notice">Restore this conversation to continue it.</p>{% endif %}
 <label class="visually-hidden" for="message-input">Message</label>
@@ -28,5 +31,6 @@
         {% if ai_notice or thread and thread.archived %}disabled{% endif %}>{{ icon('arrow-up') }}</button>
 </div>
 <p id="chat-feedback" class="help" role="status"></p>
+<a id="chat-sign-in" href="{{ url_for('pages.login') }}" target="_blank" rel="noopener" hidden>Sign in again</a>
 </form>
 </div>

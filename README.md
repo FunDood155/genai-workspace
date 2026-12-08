@@ -124,6 +124,8 @@ Plan mode and complex or ambiguous requests use `openai/gpt-oss-120b`. Routine r
 
 ## Run locally
 
+For local inference with existing models, follow the [Windows Ollama setup](docs/LOCAL_SETUP.md#use-local-ollama-on-windows). The hosted defaults use Groq and optional Gemini embeddings.
+
 1. Use Python 3.12 and clone the repository. Create a virtual environment and install `requirements.txt`.
 2. Follow the [setup guide](docs/LOCAL_SETUP.md) to start an isolated Supabase stack or apply the [foundation migration](supabase/migrations/20261206000100_foundation.sql) to a fresh hosted database. Configure the restricted `workspace_backend` login and create an Auth user.
 3. Copy [`.env.example`](.env.example) to `.env` and supply the Supabase URL, publishable key, restricted database connection, and a random Flask secret. Keep `.env` private. Set `COOKIE_SECURE=false` for local HTTP. For the assistant, set `GROQ_API_KEY` and enable AI in both the environment and Workspace Settings. Set the optional `GEMINI_API_KEY` to enable semantic search and indexing. Keyword search works without it.

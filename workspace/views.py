@@ -1,19 +1,25 @@
 import json
+from hashlib import sha256
+from queue import Empty, Full, Queue
+from threading import BoundedSemaphore, Event, Thread
 from contextlib import nullcontext
 from datetime import datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from psycopg import sql
 from werkzeug.exceptions import HTTPException
-from flask import (Blueprint, abort, current_app, flash, g, jsonify, make_response, redirect,
+from flask import (Blueprint, Response, abort, current_app, flash, g, jsonify, make_response, redirect,
                    render_template, request, url_for)
 
-from . import agent, auth, knowledge, manual, memory, titles
+from . import agent, auth, knowledge, manual, memory, ollama, titles
+from .provider import ProviderError
 from .db import transaction, turn_lock
 from .models import Conversation, Memory, NewChat, Note, Project, Settings, Task, Turn
 from .quota import allowed, generation_enabled, usage_status
 
 pages = Blueprint("pages", __name__)
+STREAM_SLOT = BoundedSemaphore(1)
 NAV = [("today","Today","sun"),("assistant","Assistant","spark"),("projects","Projects","folder"),
        ("tasks","All tasks","check"),("knowledge_page","Knowledge","book"),
        ("memory_page","Memory","memory"),("settings","Settings","gear")]
@@ -42,7 +48,9 @@ def actor_db():
 def workspace_view(db, endpoint, title, **context):
     projects = db.all("select id,title,status from projects order by status='archived',lower(title) limit 150")
     return render_template("workspace.html", nav=NAV, page=endpoint, title=title,
-                           projects=projects, **context)
+                           projects=projects, **context,
+                           local_generation=current_app.config["AI_PROVIDER"] == "ollama",
+                           embedding_provider=current_app.config["EMBEDDING_PROVIDER"])
 
 
 @pages.get("/health")
@@ -179,10 +187,16 @@ def tasks():
 
 
 def resources(db, scope):
-    return (db.all("select * from notes where project_id is not distinct from %s::uuid order by updated_at desc limit 100",(scope,)),
-            db.all("""select d.*, count(c.id) as passages,count(c.embedding) as indexed from documents d
-                   left join chunks c on c.document_id=d.id where d.project_id is not distinct from %s::uuid
-                   group by d.id order by d.created_at desc limit 100""",(scope,)))
+    column, _, _ = knowledge.embedding_space()
+    documents = db.all(sql.SQL("""select d.*,count(c.id) as passages,count(c.{field}) as indexed
+                 from documents d left join chunks c on c.document_id=d.id and c.owner_id=d.owner_id
+                 where d.project_id is not distinct from %s::uuid
+                 group by d.id order by d.created_at desc limit 100""").format(field=sql.Identifier(column)), (scope,))
+    if column == "nomic_embedding":
+        for doc in documents:
+            doc["status"] = "ready" if doc["indexed"] == doc["passages"] else "partial" if doc["indexed"] else "pending"
+    return (db.all("select * from notes where project_id is not distinct from %s::uuid order by updated_at desc limit 100",
+                   (scope,)), documents)
 
 
 def knowledge_redirect(scope, back):
@@ -385,7 +399,10 @@ def assistant():
             ai_notice = exc.description
         return workspace_view(db,"assistant","Assistant",scope=scope,selected=selected,threads=threads,
                               thread=thread,archived=archived,messages=messages,older_approvals=older_approvals,
-                              ai_notice=ai_notice,auto_policy=settings["action_policy"],
+                              ai_notice=ai_notice,
+                              draft_owner=sha256(g.user["id"].bytes).hexdigest(),
+                              local_stream=ollama.local_mode(current_app.config),
+                              auto_policy=settings["action_policy"],
                               prefill="Help me plan today. Ask about priorities when needed." if request.args.get("plan") else "")
 
 
@@ -413,6 +430,71 @@ def turn():
     result = agent.run_turn(g.user["id"],data)
     from . import safe_markdown
     return jsonify(result | {"html": str(safe_markdown(result["text"]))})
+
+
+@pages.post("/api/turns/stream")
+def stream_turn():
+    if not ollama.local_mode(current_app.config):
+        abort(404)
+    turn = Turn.model_validate(request.get_json())
+    app, actor = current_app._get_current_object(), g.user["id"]
+    if not STREAM_SLOT.acquire(blocking=False):
+        abort(409, "Local AI is busy. Wait for the current request to finish and retry.")
+    from . import safe_markdown
+
+    progress = Queue(maxsize=12)
+    finished, disconnected = Event(), Event()
+    terminal = {}
+
+    def publish(stage):
+        try:
+            progress.put_nowait(stage)
+        except Full:
+            pass
+
+    def work():
+        with app.app_context():
+            callback = ollama.PROGRESS.set(publish)
+            cancel = ollama.CANCELLED.set(disconnected.is_set)
+            try:
+                result = agent.run_turn(actor, turn)
+                terminal["result"] = result | {"html": str(safe_markdown(result["text"]))}
+            except HTTPException as exc:
+                terminal.update(error=exc.description, status=exc.code)
+            except ProviderError as exc:
+                terminal.update(error=str(exc), status=503)
+            except Exception as exc:
+                app.logger.error("Local stream failed (%s)", type(exc).__name__)
+                terminal.update(error="The local turn could not finish. Check the same request before starting again.",
+                                status=503)
+            finally:
+                ollama.PROGRESS.reset(callback)
+                ollama.CANCELLED.reset(cancel)
+                finished.set()
+                STREAM_SLOT.release()
+
+    def events():
+        try:
+            yield '{"progress":"Connecting to the workspace…"}\n'
+            while not finished.is_set() or not progress.empty():
+                try:
+                    stage = progress.get(timeout=1)
+                except Empty:
+                    yield '{"heartbeat":true}\n'
+                else:
+                    yield json.dumps({"progress": stage}) + "\n"
+            yield json.dumps(terminal, default=str) + "\n"
+        finally:
+            disconnected.set()
+
+    try:
+        Thread(target=work, daemon=True, name="workspace-local-turn").start()
+    except RuntimeError:
+        STREAM_SLOT.release()
+        raise
+    response = Response(events(), mimetype="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+    response.call_on_close(disconnected.set)
+    return response
 
 
 @pages.post("/api/conversations/<uuid:identity>/title")

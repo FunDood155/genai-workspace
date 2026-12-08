@@ -7,7 +7,7 @@ from uuid import UUID
 from werkzeug.exceptions import Conflict, NotFound
 
 from . import knowledge, manual, memory
-from .intent import mentions
+from .intent import action_verbs, mentions
 from .models import (DocumentPatch, DocumentText, Empty, ListRecords, NamedTarget, Note, NotePatch,
                      Project, ProjectPatch, TaskBatch, TaskUpdate)
 
@@ -174,7 +174,8 @@ def prepare(db, name, args, scope, local_scope, *, prompt=None, across=False, id
         raise Conflict("Name the target project before proposing the change.")
     if name.startswith("delete_") and prompt:
         title = row.get("title") or row["normalized_key"].replace("_", " ")
-        if not mentions(prompt, title) or not any(mentions(prompt, verb) for verb in ("delete", "remove")):
+        verbs = {"delete", "remove", "forget"} if name == "delete_memory" else {"delete", "remove"}
+        if not mentions(prompt, title) or not action_verbs(prompt) & verbs:
             raise Conflict("To propose deletion, name the exact record in an explicit delete request.")
     changes = args.model_dump(mode="json", exclude_unset=True,
                               exclude={"name", "task_id", "task_name", "extend_by_days"})

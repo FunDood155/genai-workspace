@@ -32,6 +32,7 @@ class Reply:
     text: str = ""
     tokens: int = 0
     calls: list[dict] = field(default_factory=list)
+    metrics: dict = field(default_factory=dict)
 
     @property
     def message(self):
@@ -197,8 +198,13 @@ def vector_param(values):
 
 
 def generation_adapter():
-    return (current_app.config.get("PROVIDER_FACTORY") or Groq)()
+    from .ollama import Ollama
+    config = current_app.config
+    return (config.get("PROVIDER_FACTORY") or (Ollama if config["AI_PROVIDER"] == "ollama" else Groq))()
 
 
 def embedding_adapter():
-    return (current_app.config.get("EMBEDDING_FACTORY") or GeminiEmbeddings)()
+    from .ollama import Ollama
+    config = current_app.config
+    return (config.get("EMBEDDING_FACTORY") or (
+        Ollama if config["EMBEDDING_PROVIDER"] == "ollama" else GeminiEmbeddings))()
