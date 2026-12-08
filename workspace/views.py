@@ -15,14 +15,14 @@ from flask import (Blueprint, Response, abort, current_app, flash, g, jsonify, m
 from . import agent, auth, knowledge, manual, memory, ollama, titles
 from .provider import ProviderError
 from .db import transaction, turn_lock
-from .models import Conversation, Memory, NewChat, Note, Project, Settings, Task, Turn
+from .models import Conversation, DocumentText, Memory, NewChat, Note, Project, Settings, Task, Turn
 from .quota import allowed, generation_enabled, usage_status
 
 pages = Blueprint("pages", __name__)
 STREAM_SLOT = BoundedSemaphore(1)
-NAV = [("today","Today","sun"),("assistant","Assistant","spark"),("projects","Projects","folder"),
-       ("tasks","All tasks","check"),("knowledge_page","Knowledge","book"),
-       ("memory_page","Memory","memory"),("settings","Settings","gear")]
+NAV = [("assistant","Assistant","spark"),("projects","Projects","folder"),
+       ("tasks","Tasks","check"),("knowledge_page","Knowledge","book"),("memory_page","Memory","memory"),
+       ("today","Today","sun"),("settings","Settings","gear")]
 
 
 def uid(value):
@@ -74,7 +74,7 @@ def login():
     if not response.is_success or not response.json().get("access_token"):
         return render_template("login.html", error="The email or password could not be verified."), 401
     data = response.json()
-    reply = make_response(redirect(url_for("pages.today")))
+    reply = make_response(redirect(url_for("pages.assistant")))
     auth.set_cookie(reply, auth.ACCESS, data["access_token"], min(int(data.get("expires_in", 3600)), 3600))
     return reply
 
@@ -259,8 +259,10 @@ def upload():
     if not file or not file.filename:
         abort(400,"Choose a document.")
     with actor_db() as db:
-        knowledge.upload(db, scope, file.filename, file.stream.read(knowledge.MAX_BYTES+1))
-    flash("Extracted text saved. Keyword search is ready.")
+        doc = knowledge.upload(db, scope, file.filename, file.stream.read(knowledge.MAX_BYTES+1))
+    statuses = knowledge.auto_index(g.user["id"], "document", [doc["id"]])
+    flash("Document saved. " + statuses.get(str(doc["id"]), "Keyword search is ready. See the document for indexing."))
+
     return knowledge_redirect(scope, request.form.get("return"))
 
 
@@ -273,7 +275,13 @@ def document_action(identity):
             if request.form.get("confirm") != "yes":
                 abort(400,"Confirm deletion.")
             db.delete("documents", identity)
-    if action in {"index","reset"}:
+        elif action == "replace":
+            data = DocumentText.model_validate({"title":doc["title"], "text":request.form.get("text")})
+            knowledge.update_text(db, identity, None, data.text)
+    if action == "replace":
+        statuses = knowledge.auto_index(g.user["id"], "document", [identity])
+        flash("Document updated. " + statuses.get(str(identity), "Keyword search is ready. See the document for indexing."))
+    elif action in {"index","reset"}:
         flash(knowledge.index_document(g.user["id"], identity, reset=action == "reset"))
     elif action == "delete":
         flash("Document and its passages deleted.")
@@ -288,18 +296,22 @@ def memory_page():
     scope = uid(raw_scope) if raw_scope != "all" else None
     with actor_db() as db:
         db.scope(scope)
-        if request.method == "POST":
-            if request.form.get("confirm") != "yes":
-                abort(400,"Confirm that this is a current record.")
-            data = Memory.model_validate(form_data(Memory.model_fields))
-            memory.save(db, scope, data)
-            flash("Memory saved.")
-            return redirect(url_for("pages.memory_page", project=scope))
-        query = request.args.get("q","").strip()[:140]
-        all_scopes = raw_scope in {None, "all"}
-        rows = memory.list_memory(db, scope, query, all_scopes=all_scopes)
-        return workspace_view(db, "memory_page", "Memory", rows=rows, scope=scope, query=query,
-                              all_scopes=all_scopes)
+        if request.method == "GET":
+            query = request.args.get("q","").strip()[:140]
+            all_scopes = raw_scope in {None, "all"}
+            rows = memory.list_memory(db, scope, query, all_scopes=all_scopes)
+            return workspace_view(db, "memory_page", "Memory", rows=rows, scope=scope, query=query,
+                                  all_scopes=all_scopes)
+        if request.form.get("confirm") != "yes":
+            abort(400,"Confirm that this is a current record.")
+        data = Memory.model_validate(form_data(Memory.model_fields))
+        receipt = memory.save(db, scope, data)
+    flash("Memory saved.")
+    if receipt["status"] == "saved":
+        statuses = knowledge.auto_index(g.user["id"], "memory", [UUID(receipt["memory_id"])])
+        if statuses.get(receipt["memory_id"]) not in {None, "Ready"}:
+            flash(statuses[receipt["memory_id"]])
+    return redirect(url_for("pages.memory_page", project=scope))
 
 
 @pages.route("/memory/<uuid:identity>", methods=["GET","POST"])
@@ -328,6 +340,8 @@ def memory_detail(identity):
             flash("Memory revision undone.")
         elif action != "index":
             abort(400,"Confirm the requested memory action.")
+    if action == "edit":
+        knowledge.auto_index(g.user["id"], "memory", [identity])
     if action == "index":
         knowledge.index_memory(g.user["id"], identity)
         flash("Active memory indexed.")
@@ -341,13 +355,22 @@ def settings():
             flags = {key: request.form.get(key) == "yes"
                      for key in ("ai_allowed","share_context","auto_memory","use_memory")}
             data = Settings.model_validate(form_data({"display_name","timezone","action_policy"}) | flags)
+            previous = db.settings(lock=True)
+            confirmed = request.form.get("permission_confirmation") == data.action_policy
+            retained = previous["action_policy"] == data.action_policy and previous.get("persistent_agent_consent", False)
+            persistent = data.action_policy != "approval" and (confirmed or retained)
+            if data.action_policy != "approval" and not persistent and previous["action_policy"] != data.action_policy:
+                abort(400, "Confirm the selected persistent permission before saving.")
+            auto_index = (request.form.get("auto_index") == "yes" if "index_preference" in request.form
+                          else previous.get("auto_index", True))
             db.execute("""insert into workspace_private.settings
-                       (owner_id,display_name,timezone,ai_allowed,share_context,auto_memory,use_memory,action_policy)
-                       values (%s,%s,%s,%s,%s,%s,%s,%s) on conflict (owner_id) do update set
+                       (owner_id,display_name,timezone,ai_allowed,share_context,auto_memory,use_memory,action_policy,persistent_agent_consent,auto_index)
+                       values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (owner_id) do update set
                        display_name=excluded.display_name,timezone=excluded.timezone,ai_allowed=excluded.ai_allowed,
                        share_context=excluded.share_context,auto_memory=excluded.auto_memory,
-                       use_memory=excluded.use_memory,action_policy=excluded.action_policy""",
-                       (g.user["id"], *data.model_dump().values()))
+                       use_memory=excluded.use_memory,action_policy=excluded.action_policy,
+                       persistent_agent_consent=excluded.persistent_agent_consent,auto_index=excluded.auto_index""",
+                       (g.user["id"], *data.model_dump().values(), persistent, auto_index))
             flash("Settings saved.")
             return redirect(url_for("pages.settings"))
         preferences = db.settings()
@@ -369,6 +392,11 @@ def assistant():
         messages = db.all(f"""with recent_runs as (
                                 select r.id,coalesce(assistant_message_id,user_message_id) as message_id,
                                        exists(select 1 from workspace_private.approvals a where a.run_id=r.id) as has_approvals,
+                                       exists(select 1 from workspace_private.events e where e.run_id=r.id
+                                           and (e.kind='action_plan' or (e.detail->'result'->>'status' in ('saved','deleted')
+                                               and (e.detail->'result' ? 'records' or e.detail->'result' ? 'memory_id')))) as has_results,
+                                       (select e.detail->>'text' from workspace_private.events e where e.run_id=r.id
+                                           and e.kind='answer' order by e.id desc limit 1) as answer,
                                        {agent.PRIVATE_HISTORY} as private_history
                                 from workspace_private.runs r where conversation_id=%s
                                 order by created_at desc limit 100
@@ -376,7 +404,7 @@ def assistant():
                                 select * from messages where conversation_id=%s
                                 order by created_at desc,id desc limit 100
                            )
-                           select m.*,r.id as run_id,r.has_approvals,r.private_history from recent_messages m
+                           select m.*,r.id as run_id,r.has_approvals,r.has_results,r.answer,r.private_history from recent_messages m
                            left join recent_runs r on r.message_id=m.id order by m.created_at,m.id""",
                           (identity, identity)) if thread else []
         if identity:
@@ -390,7 +418,8 @@ def assistant():
         for item in messages:
             if item["role"] == "assistant":
                 item["body"] = (agent.PRIVATE_REPLY if scope is None and item.get("private_history")
-                                else agent.hide_ids(item["body"]))
+                                else item["answer"] if item["answer"] is not None
+                                else agent.clean_historical_answer(agent.hide_ids(item["body"])))
         settings = db.settings()
         try:
             allowed(settings)
@@ -402,7 +431,7 @@ def assistant():
                               ai_notice=ai_notice,
                               draft_owner=sha256(g.user["id"].bytes).hexdigest(),
                               local_stream=ollama.local_mode(current_app.config),
-                              auto_policy=settings["action_policy"],
+                              auto_policy=settings["action_policy"], persistent_policy=settings.get("persistent_agent_consent", False),
                               prefill="Help me plan today. Ask about priorities when needed." if request.args.get("plan") else "")
 
 
@@ -424,12 +453,17 @@ def edit_chat(identity):
     return redirect(url_for("pages.assistant",chat=identity))
 
 
+def rendered_turn(result):
+    from . import safe_markdown
+    return result | {"html": str(safe_markdown(result["text"])),
+                     "answer_html": str(safe_markdown(result.get("answer", result["text"])))}
+
+
 @pages.post("/api/turns")
 def turn():
     data = Turn.model_validate(request.get_json())
     result = agent.run_turn(g.user["id"],data)
-    from . import safe_markdown
-    return jsonify(result | {"html": str(safe_markdown(result["text"]))})
+    return jsonify(rendered_turn(result))
 
 
 @pages.post("/api/turns/stream")
@@ -440,8 +474,6 @@ def stream_turn():
     app, actor = current_app._get_current_object(), g.user["id"]
     if not STREAM_SLOT.acquire(blocking=False):
         abort(409, "Local AI is busy. Wait for the current request to finish and retry.")
-    from . import safe_markdown
-
     progress = Queue(maxsize=12)
     finished, disconnected = Event(), Event()
     terminal = {}
@@ -458,7 +490,7 @@ def stream_turn():
             cancel = ollama.CANCELLED.set(disconnected.is_set)
             try:
                 result = agent.run_turn(actor, turn)
-                terminal["result"] = result | {"html": str(safe_markdown(result["text"]))}
+                terminal["result"] = rendered_turn(result)
             except HTTPException as exc:
                 terminal.update(error=exc.description, status=exc.code)
             except ProviderError as exc:

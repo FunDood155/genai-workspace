@@ -1,10 +1,11 @@
 import hashlib
+from contextlib import nullcontext
 from io import BytesIO
 from time import monotonic
 from pathlib import Path
 
 from flask import current_app
-from psycopg import sql
+from psycopg import Error as DatabaseError, sql
 from pypdf import PdfReader
 from werkzeug.exceptions import Conflict, HTTPException, UnprocessableEntity
 
@@ -104,12 +105,13 @@ def embedding_space():
     return "embedding", "embedding_model", MODEL_VERSION
 
 
-def index_document(actor, document_id, reset=False):
+def index_document(actor, document_id, reset=False, *, locked=False, deadline=None):
     column, version_column, version = embedding_space()
     hosted = column == "embedding"
     config = current_app.config
-    deadline = monotonic() + (config["OLLAMA_TURN_TIMEOUT"] if not hosted else 49)
-    with turn_lock(actor), ollama.turn_deadline(deadline):
+    deadline = deadline or monotonic() + (config["OLLAMA_TURN_TIMEOUT"] if not hosted else 49)
+    guard = nullcontext() if locked else turn_lock(actor)
+    with guard, ollama.turn_deadline(deadline):
         with transaction(actor) as db:
             allowed(db.settings(), context=True, embedding=True)
             doc = db.get("documents", document_id)
@@ -168,6 +170,73 @@ def index_memory(actor, memory_id):
             db.execute(sql.SQL("""update memory_revisions set {}=%s,{}=%s where memory_id=%s and revision=%s""").format(
                 sql.Identifier(column), sql.Identifier(version_column)),
                 (vector_param(vector), version, memory_id, revision))
+
+
+def index_memory_batch(actor, memory_ids, deadline):
+    """One embedding request for up to five active, still-authorized revisions."""
+    column, version_column, version = embedding_space()
+    with transaction(actor) as db:
+        settings = db.settings()
+        allowed(settings, context=True, embedding=True)
+        if not settings["use_memory"] or not settings.get("auto_index", True):
+            return {}
+        rows = db.all(sql.SQL("""select m.id,m.project_id,m.current_revision,r.value
+            from memories m join memory_revisions r on r.owner_id=m.owner_id and r.memory_id=m.id
+              and r.revision=m.current_revision
+            left join projects p on p.id=m.project_id
+            where m.id=any(%s::uuid[]) and r.{} is distinct from %s
+              and (m.project_id is null or p.status<>'archived') order by m.id limit 5""").format(
+               sql.Identifier(version_column)), (memory_ids, version))
+    if not rows:
+        return {}
+    with ollama.turn_deadline(deadline):
+        reserve(actor, context=True, embedding=True)
+        vectors = embedding_adapter().embed([r["value"] for r in rows], "RETRIEVAL_DOCUMENT")
+        indexed = [(row, vector_param(vector)) for row, vector in zip(rows, vectors, strict=True)]
+    outcome = {}
+    with transaction(actor) as db:
+        for row, vector in indexed:
+            current = db.get("memories", row["id"], lock=True)
+            if current["current_revision"] != row["current_revision"]:
+                continue
+            db.scope(current["project_id"], writable=True)
+            db.execute(sql.SQL("""update memory_revisions set {}=%s,{}=%s where memory_id=%s and revision=%s""").format(
+                sql.Identifier(column), sql.Identifier(version_column)),
+                (vector, version, row["id"], row["current_revision"]))
+            outcome[str(row["id"])] = "Ready"
+    return outcome
+
+
+def auto_index(actor, kind, identities, *, locked=False, deadline=None):
+    if not identities or current_app.config["EMBEDDING_PROVIDER"] == "none":
+        return {}
+    with transaction(actor) as db:
+        settings = db.settings()
+    if not (settings.get("auto_index", True) and settings["ai_allowed"] and settings["share_context"]):
+        return {}
+    local = current_app.config["EMBEDDING_PROVIDER"] == "ollama"
+    deadline = deadline or monotonic() + (current_app.config["OLLAMA_TIMEOUT"] if local else 9)
+    margin = 5 if local else 8
+    if deadline - monotonic() < margin:
+        return {}
+    try:
+        ollama.check_cancelled()
+        ollama.report("Indexing documents…" if kind == "document" else "Indexing memory…")
+        if kind == "document":
+            identity = identities[0]
+            status = index_document(actor, identity, locked=locked, deadline=deadline)
+            return {str(identity): status}
+        guard = nullcontext() if locked else turn_lock(actor)
+        with guard:
+            return index_memory_batch(actor, identities[:5], deadline)
+    except (HTTPException, ProviderError, ValueError, DatabaseError) as exc:
+        if isinstance(exc, DatabaseError):
+            detail = "The database could not finish indexing."
+        elif isinstance(exc, ValueError):
+            detail = "Incompatible embeddings."
+        else:
+            detail = getattr(exc, "description", str(exc))
+        return {str(identity): "Indexing pending. " + detail for identity in identities[:5]}
 
 
 def embed_query(actor, query):

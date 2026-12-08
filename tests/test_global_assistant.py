@@ -166,7 +166,8 @@ def test_document_note_and_memory_changes(app, signed, ready, provider):
                        name="Study guide",text="Lists and sets.")
     assert approve(client,document)["status"] == "approved"
     with app.app_context(), transaction(ready) as db:
-        assert db.one("select body,embedding from chunks") == {"body":"Lists and sets.","embedding":None}
+        updated = db.one("select body,embedding_model from chunks")
+        assert updated == {"body":"Lists and sets.","embedding_model":"gemini-embedding-001:768:v1"}
     document = propose(client,provider,"delete_document","Delete Study guide",name="Study guide")
     assert approve(client,document)["result"]["status"] == "deleted"
     with app.app_context(), transaction(ready) as db:

@@ -1,13 +1,14 @@
 """Resolve presentation mode and project targets without delegating authority to a model."""
 import re
+from dataclasses import dataclass
 
 ACTION = re.compile(
     r"(?:^|[;.!?:,]\s*|\b(?:and then|then|and|also|to)\s+)(?:(?:please|(?:can|could|would|will) you|"
     r"i want you to)\s+)*(create|add|make|save|write|import|rename|update|edit|change|extend|"
-    r"move|mark|complete|delete|remove|archive|restore|revise|propose|set|forget)\b", re.I
+    r"move|mark|complete|delete|remove|archive|restore|revise|correct|fix|remember|store|propose|set|forget)\b", re.I
 )
 CREATE = {"create", "add", "make", "save", "write", "import", "propose"}
-PATCH = {"rename", "update", "edit", "change", "extend", "move", "mark", "complete", "archive", "restore", "revise", "set"}
+PATCH = {"rename", "update", "edit", "change", "extend", "move", "mark", "complete", "archive", "restore", "revise", "correct", "fix", "set"}
 DELETE = {"delete", "remove"}
 PLANNING = re.compile(r"\b(plan|roadmap|milestones|break down|strategy)\b", re.I)
 HYPOTHETICAL = re.compile(r"\b(what if|suppose|hypothetical(?:ly)?|for example|how (?:can|do|should|could|would) (?:i|we|you)|(?:should|shall) (?:i|we|you)|would (?:it|i|we)|can i|thinking (?:of|about)|teach me|show me how|how to (?:create|add|update|delete|edit|save|archive|rename))\b", re.I)
@@ -19,10 +20,10 @@ QUOTED = re.compile(r'(?s:```.*?(?:```|\Z))|["“][^"”]*["”]|`[^`]*`')
 NO_DUPLICATE_CREATES = re.compile(r"\b(?:without (?:creating|adding|making)|"
                                   r"(?:do not|don't) (?:create|add|make)) (?:any )?duplicate\b", re.I)
 NEGATED_CLAUSE = re.compile(r"\b(?:without|do not|don't|never|avoid|no need to|instead of|rather than)\b", re.I)
-CONFIRM = re.compile(r"^(?:(?:yes[, ]+)?(?:do it|go ahead|proceed|approve|confirm|yes|do that|do them)(?: please)?)[.!\s]*$", re.I)
+CONFIRM = re.compile(r"^(?:(?:yes[, ]+)?(?:do it|go ahead|proceed|continue(?: the remaining work)?|approve|confirm|yes|do that|do them)(?: please)?)[.!\s]*$", re.I)
 FOLLOW_PROJECT = re.compile(r"\b(this project|that project|same project|there|in it|its (?:tasks|notes|knowledge))\b", re.I)
 UNASSIGNED = re.compile(r"\b(unassigned|no project|outside any project)\b", re.I)
-CAPTURE = re.compile(r"\b(?:remember|my name is|call me|i go by|i (?:now )?(?:like|prefer|love|dislike|enjoy)|my (?:favorite|favourite|preferred|preference)|always|from now on|we (?:confirmed|decided|chose|will use)|confirmed|decision|workflow|process)\b", re.I)
+CAPTURE = re.compile(r"\b(?:remember|store|correct(?: my)?|my name is|call me|i go by|i (?:now )?(?:like|prefer|love|dislike|enjoy)|my (?:favorite|favourite|preferred|preference)|always|from now on|we (?:confirmed|decided|chose|will use)|confirmed|decision|workflow|process)\b", re.I)
 FACT = re.compile(r"\b(?:uses?|runs?|built|has|have|finished|completed|progress)\b", re.I)
 CLAUSE = re.compile(r"(?<=[?!;])\s+|\n+|\s+and\s+(?=(?:remember|always|i (?:now )?(?:prefer|like)|my favorite|my favourite)\b)", re.I)
 RECALL = re.compile(r"^(?:wt|what|which|who|how|why|where|when|do i|did i|do you remember|can you recall|recall|list|show)\b", re.I)
@@ -44,20 +45,34 @@ def directive_text(prompt):
                     directive, maxsplit=1, flags=re.I)[0]
 
 
-def action_verbs(prompt):
+@dataclass(frozen=True)
+class Clause:
+    text: str
+    verbs: frozenset[str]
+
+
+def action_clauses(prompt):
     directive = directive_text(prompt)
-    if READ_ONLY.search(directive) or HYPOTHETICAL.search(directive):
-        return set()
-    verbs = set()
-    for clause in re.split(r"(?<=[?;.!])\s+|\n+", directive):
-        clause = re.sub(r"^\s*(?:[-*•]\s+|\d+[.)]\s+)?", "", clause)
-        if RECALL.match(clause) and not re.search(r"\band (?:then )?(?:save|update|change|mark|import|rename|extend|add|create)\b", clause, re.I):
+    if READ_ONLY.search(directive):
+        return []
+    result = []
+    speculative = HYPOTHETICAL.search(directive)
+    for sentence in re.split(r"(?<=[?;.!])\s+|\n+", directive):
+        sentence = re.sub(r"^\s*(?:[-*•]\s+|\d+[.)]\s+)?", "", sentence)
+        # A new explicit instruction can follow a question. A bare continuation of a hypothetical cannot.
+        if HYPOTHETICAL.search(sentence) or (speculative and re.match(r"then\b", sentence, re.I)):
             continue
-        requested = NEGATED_CLAUSE.split(clause, maxsplit=1)[0]
-        verbs.update(word.casefold() for word in ACTION.findall(requested))
-    if NO_DUPLICATE_CREATES.search(directive):
-        verbs -= {"create", "add", "make"}
-    return verbs
+        requested = NEGATED_CLAUSE.split(sentence, maxsplit=1)[0]
+        verbs = frozenset(word.casefold() for word in ACTION.findall(requested))
+        if NO_DUPLICATE_CREATES.search(directive):
+            verbs -= {"create", "add", "make"}
+        if verbs and (not RECALL.match(sentence) or re.search(r"\band (?:then )?\w+", requested, re.I)):
+            result.append(Clause(sentence, verbs))
+    return result
+
+
+def action_verbs(prompt):
+    return set().union(*(clause.verbs for clause in action_clauses(prompt)))
 
 
 def turn_mode(turn):

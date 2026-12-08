@@ -177,6 +177,10 @@ In Knowledge, import a synthetic text document, choose **Index with Nomic**, the
 
 To return to cloud inference, set `AI_PROVIDER=groq` and `EMBEDDING_PROVIDER=gemini`, restore the necessary private keys in the local config, and restart Flask. The three Groq routes resume automatically. Index documents and active memory revisions added or changed while using Nomic if you want those records to appear in Gemini semantic results. See the [Handoff 003 implementation notes](archive/003-local-ai-integration.md) for limits, migration and the Windows acceptance checklist.
 
+### Handoff 004 permissions and receipts
+
+Apply the [permission and indexing settings migration](../supabase/migrations/20261208191907_persistent_agent_permissions.sql) after the Handoff 003 migration. Settings defaults to review for business writes. To enable **Allow explicit low-risk actions** or **Allow all**, select the mode and its matching confirmation before saving. **Always request approval** restores the review flow. Automatic indexing has its own switch and still uses the selected embedding provider and available quota. See the [Handoff 004 runbook](archive/004-agent-reliability-autonomy.md) for recovery and rollback.
+
 ### Run the test suite
 
 The offline cases run with `python -m pytest -q`. Set these additional variables for the isolated integration and browser tests. Use loopback URLs and the keys from the **local** Supabase status output.

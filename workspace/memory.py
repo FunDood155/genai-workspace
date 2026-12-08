@@ -16,7 +16,7 @@ SENSITIVE = re.compile(
 TENTATIVE = re.compile(r"\b(maybe|might|hypothetical|for example|suppose|what if|considering|tentative)\b", re.I)
 CUES = {
     "personal_information": r"\b(my name is|call me|i go by)\b",
-    "personal_preference": r"\b(i (now )?(like|prefer|love|dislike|enjoy)|my (?:preference|favou?rite|preferred))\b",
+    "personal_preference": r"\b(i (now )?(like|prefer|love|dislike|enjoy)|my (?:preference|favou?rite|preferred)|(?:remember|store)(?: as)? my)\b",
     "general_instruction": r"\b(always|please|from now on|keep|explain|use|avoid)\b",
     "project_memory": r"\b(uses?|is|are|runs?|built|has|have|finished|completed|progress)\b",
     "project_instruction": r"\b(always|please|from now on|prefer|keep|use|avoid|must)\b",
@@ -46,7 +46,7 @@ def normalized_text(value):
         {"’": "'", "–": "-", "—": "-", "：": ":"})).casefold().split())
 
 
-def capture_guard(data: Capture, message, project):
+def capture_guard(data: Capture, message, project, *, verified_label=False):
     evidence, source = normalized_text(data.evidence), normalized_text(message)
     if data.intent in {"tentative", "ambiguous"} or evidence not in source:
         return "Capture needs a clear statement in your current message."
@@ -62,11 +62,15 @@ def capture_guard(data: Capture, message, project):
     if re.search(r"^\s*(summarize|translate|quote|rewrite|classify|analyze)\b", source) or re.search(
             r"\b(summarize|translate|quote|rewrite|classify|analyze|pretend|hypothetical|maybe|suppose|what if|for example)\b", clause):
         return "Quoted or transformed text is not an explicit user preference or fact."
-    if (quoted_block or any(prefix.count(mark) % 2 for mark in ('"', '`'))
+    if (quoted_block or evidence.startswith((">", "```")) or any(prefix.count(mark) % 2 for mark in ('"', '`'))
             or prefix.count("“") > prefix.count("”") or prefix.endswith("'") and suffix.startswith("'")):
         return "Quoted content is not an explicit user preference or fact."
-    if normalized_text(data.value) not in evidence or not re.search(CUES[data.category], evidence):
-        return "Capture needs a verbatim value and an explicit statement of this type."
+    value = normalized_text(data.value).strip('"“”')
+    # Ignore presentation punctuation when the same ordered words occur in the supplied evidence.
+    words = lambda text: " ".join(re.findall(r"[^\W_]+", text))
+    supported = value in evidence or bool(words(value) and (" " + words(value) + " ") in (" " + words(evidence) + " "))
+    if not supported or not (verified_label or re.search(CUES[data.category], evidence)):
+        return "Capture needs a value supported by your statement and a matching memory type."
     if project is None and data.category not in GLOBAL:
         return "Select the relevant project before saving project memory."
     if data.category in GLOBAL and re.search(r"\b(this project|for the project|for this project)\b", evidence):
@@ -89,12 +93,14 @@ def capture_topic(db, project, data):
         old_value = normalized_text(row["value"])
         prior_mentioned = old_value != normalized_text(data.value) and re.search(
             r"(?<!\w)" + re.escape(old_value) + r"(?!\w)", evidence)
-        return bool(prior_mentioned or topics & words)
+        return bool(prior_mentioned or topics and topics <= words)
 
     if prior:
-        if normalized_text(prior["value"]) == normalized_text(data.value) or matches_evidence(prior):
+        if normalized_text(prior["value"]) == normalized_text(data.value):
             return key, prior
-        raise Conflict("Name the existing memory topic or its previous value before correcting it.")
+        topics = set(prior["normalized_key"].split("_")) - generic
+        if topics and topics <= words:
+            return key, prior
     matches = [row for row in list_memory(db, project, categories=[data.category]) if matches_evidence(row)]
     if len(matches) > 1:
         raise Conflict("Several saved memories match this correction. Name the exact topic.")
@@ -102,7 +108,7 @@ def capture_topic(db, project, data):
 
 
 def needs_review(data, prior):
-    if prior and prior["value"].casefold() == data.value.casefold():
+    if prior and normalized_text(prior["value"]) == normalized_text(data.value):
         return False
     return (data.category in REVIEW or data.intent == "material_change"
             or bool(prior and data.category == "project_decision")
@@ -120,7 +126,7 @@ def save(db, scope, data: Memory, source=None, expected=None, review=False):
     prior = active(db, scope, data.category, key, lock=True)
     if review and (f'{prior["id"]}:{prior["current_revision"]}' if prior else None) != expected:
         raise Conflict("The memory changed after this proposal was created.")
-    if prior and prior["value"].casefold() == data.value.casefold():
+    if prior and normalized_text(prior["value"]) == normalized_text(data.value):
         return receipt(prior, prior["current_revision"], "unchanged")
     if not prior:
         prior = db.insert("memories", project_id=scope, category=data.category, normalized_key=key)

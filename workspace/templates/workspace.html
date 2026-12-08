@@ -4,13 +4,18 @@
 <a class="skip" href="#main">Skip to workspace</a>
 <div class="shell">
 <nav class="rail" aria-label="Primary navigation">
-<a class="brand-mark" href="{{ url_for('pages.today') }}" aria-label="GenAI Workspace home">W</a>
+<a class="brand-mark" href="{{ url_for('pages.assistant') }}" aria-label="Mindlo home">M</a>
 {% for endpoint,label,glyph in nav %}
 <a class="rail-link {{ 'selected' if page == endpoint }}" href="{{ url_for('pages.' ~ endpoint) }}" aria-label="{{ label }}" title="{{ label }}" {% if page == endpoint %}aria-current="page"{% endif %}>{{ icon(glyph) }}<span>{{ label }}</span></a>
 {% endfor %}
 </nav>
 <aside class="sidebar" id="workspace-sidebar">
-<a class="wordmark" href="{{ url_for('pages.today') }}">GenAI Workspace</a>
+<a class="wordmark" href="{{ url_for('pages.assistant') }}">Mindlo</a>
+<nav class="drawer-nav" aria-label="Workspace navigation">
+{% for endpoint,label,glyph in nav %}
+<a href="{{ url_for('pages.' ~ endpoint) }}" {% if page == endpoint %}aria-current="page"{% endif %}>{{ icon(glyph) }}{{ label }}</a>
+{% endfor %}
+</nav>
 {% if page == 'assistant' %}
 {% if selected %}<div class="sidebar-section"><p class="help">Project context · {{ selected.title }}</p>
 <a href="{{ url_for('pages.assistant') }}">Global assistant</a></div>{% endif %}
@@ -40,9 +45,11 @@
 <main class="main {{ 'chat-main' if page == 'assistant' }}" id="main" tabindex="-1">
 <header class="page-header">
 <button class="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="false" type="button" aria-label="Toggle workspace sidebar">{{ icon('menu') }}</button>
-<div><span class="eyebrow">{{ project.title if project else selected.title if selected else 'Workspace' }}</span><h1>{{ title }}</h1></div>
+<div>{% if page != 'assistant' or selected %}<span class="eyebrow">{{ project.title if project else selected.title if selected else 'Workspace' }}</span>{% endif %}<h1>{{ title }}</h1></div>
 {% if page == 'assistant' %}
-<div class="header-actions"><button type="button" id="temporary-toggle" aria-pressed="false">Temporary chat</button>
+<div class="header-actions">
+<a class="agent-policy" href="{{ url_for('pages.settings') }}#agent-permissions">{{ 'Allow all' if auto_policy == 'allow_all' else 'Low-risk access' if auto_policy == 'low_risk' and persistent_policy else 'Ask to act' }}</a>
+<button type="button" id="temporary-toggle" aria-pressed="false">Temporary chat</button>
 {% if thread %}<details class="header-menu"><summary class="button">Manage chat</summary>
 <form method="post" action="{{ url_for('pages.edit_chat',identity=thread.id) }}" class="stack">
 {{ token(csrf) }}<label>Title<input name="title" required maxlength="140" value="{{ thread.title }}"></label>
@@ -163,9 +170,23 @@
 <label class="checkline"><input type="checkbox" name="auto_memory" value="yes" {% if settings.auto_memory %}checked{% endif %}> Automatically save explicit durable preferences and project facts</label>
 <label class="checkline"><input type="checkbox" name="use_memory" value="yes" {% if settings.use_memory %}checked{% endif %}> Use saved memory in assistant context</label>
 <p class="help">Automatic capture is opt-in. Rule changes and conflicting decisions require review. You can undo or delete saved memory.</p></section>
-<section class="card"><h2>Agent permissions</h2>
-<label>Business writes<select name="action_policy"><option value="approval">Always request approval</option><option value="low_risk" {% if settings.action_policy == 'low_risk' %}selected{% endif %}>Allow explicit low-risk creates when enabled for the turn</option></select></label>
-<p class="help">The assistant can propose exact workspace changes. Approval applies only to the listed changes and expires in 15 minutes.</p></section>
+<section class="card" id="agent-permissions"><h2>Agent permissions</h2>
+<label>Permission mode<select name="action_policy">
+<option value="approval" {% if settings.action_policy == 'approval' %}selected{% endif %}>Always request approval</option>
+<option value="low_risk" {% if settings.action_policy == 'low_risk' %}selected{% endif %}>Allow explicit low-risk actions</option>
+<option value="allow_all" {% if settings.action_policy == 'allow_all' %}selected{% endif %}>Allow all</option>
+</select></label>
+<p class="help">Low-risk access allows exact task and note creates. Allow all also permits explicitly requested workspace changes, including exact named deletes and memory revisions. Deletions can be permanent.</p>
+<label>Confirm a new persistent permission<select name="permission_confirmation">
+<option value="">Keep the current permission or switch to approval</option>
+<option value="low_risk">I confirm persistent low-risk access</option>
+<option value="allow_all">I confirm Allow all</option>
+</select></label>
+{% if settings.action_policy == 'low_risk' and not settings.persistent_agent_consent %}
+<p class="help">Your current low-risk setting still asks for permission each turn.</p>{% endif %}
+<input type="hidden" name="index_preference" value="yes">
+<label class="checkline"><input type="checkbox" name="auto_index" value="yes" {% if settings.get('auto_index',true) %}checked{% endif %}> Automatically index new documents and active memories</label>
+<p class="help">Indexing uses the selected embedding provider and counts toward cloud limits when applicable.</p></section>
 <div><button class="primary">Save settings</button></div></form>
 {% endif %}
 </div></div>

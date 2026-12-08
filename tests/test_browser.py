@@ -37,7 +37,7 @@ def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
             page.get_by_label("Email").fill(accounts[0]["email"])
             page.get_by_label("Password").fill(PASSWORD)
             page.get_by_role("button",name="Sign in").click()
-            page.get_by_role("heading",name="Today",exact=True).wait_for()
+            page.get_by_role("heading",name="Assistant",exact=True).wait_for()
             for path,title in [("/projects","Projects"),("/tasks","All tasks"),("/knowledge","Knowledge"),
                                ("/memory","Memory"),("/settings","Settings")]:
                 page.goto(base+path)
@@ -78,11 +78,15 @@ def test_desktop_mobile_workspace_and_approval(app,accounts,ready,provider):
             page.get_by_role("button", name="Approve exact changes").wait_for()
             page.reload()
             page.get_by_role("button", name="Approve exact changes").click()
-            page.get_by_text("Review task batch · approved").wait_for()
+            page.get_by_text("Task created: Browser-approved task.").wait_for()
             page.get_by_text("Execution details", exact=True).last.click()
+            page.get_by_text("Review task batch · approved").wait_for()
             page.get_by_text(f"Model responded · {provider.requests[-1][3]} · Routine request").wait_for()
             assert not page.locator(".message img").count()
-            assert page.get_by_text("It has not been applied.", exact=False).count() == 1
+            page.set_viewport_size({"width":1024,"height":768})
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            assert page.get_by_role("button", name="Send").is_visible()
+            assert page.get_by_text("It has not been applied.", exact=False).count() == 0
             page.get_by_role("button",name="Temporary chat").click()
             page.get_by_text("This conversation disappears when you leave.").wait_for()
             page.get_by_role("button",name="Temporary chat").click()
@@ -132,7 +136,7 @@ def test_local_stream_reauth_restores_draft_and_request(app, accounts, ready):
                 target.get_by_label("Email").fill(accounts[0]["email"])
                 target.get_by_label("Password").fill(PASSWORD)
                 target.get_by_role("button", name="Sign in").click()
-                target.get_by_role("heading", name="Today", exact=True).wait_for()
+                target.get_by_role("heading", name="Assistant", exact=True).wait_for()
             page.goto(base + "/login")
             authenticate(page)
             page.goto(base + "/assistant")
@@ -155,10 +159,10 @@ def test_local_stream_reauth_restores_draft_and_request(app, accounts, ready):
             box.press("Enter")
             page.get_by_role("button", name="Approve exact changes").wait_for()
             assert requests[0]["request_id"] == requests[1]["request_id"]
-            assert page.get_by_text("It has not been applied.", exact=False).count() == 1
+            page.get_by_text("1 change needs your review.").wait_for()
             page.reload()
             page.get_by_role("button", name="Approve exact changes").click()
-            page.get_by_text("Review task batch · approved").wait_for()
+            page.get_by_text("Task created: Recovered task.").wait_for()
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
             browser.close()
         with app.app_context(), transaction(ready) as db:

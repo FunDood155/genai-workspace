@@ -117,7 +117,9 @@ class Store:
             raise Conflict("Restore the archived project before making changes.")
         return result
 
-    def settings(self):
-        result = self.one("select * from workspace_private.settings where owner_id=%s", (self.actor,))
+    def settings(self, *, lock=False):
+        suffix = " for update" if lock else ""
+        result = self.one("select * from workspace_private.settings where owner_id=%s" + suffix, (self.actor,))
         return result or dict(display_name="", timezone="UTC", ai_allowed=False, auto_memory=False,
-                              share_context=False, use_memory=True, action_policy="approval")
+                              share_context=False, use_memory=True, action_policy="approval",
+                              persistent_agent_consent=False, auto_index=True)

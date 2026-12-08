@@ -43,7 +43,7 @@
 {% endmacro %}
 {% macro task_list(tasks,scope,projects,csrf,back='') %}
 <div class="rows">
-{% for item in tasks %}<details class="row"><summary>
+{% for item in tasks %}<details class="row" id="task-{{ item.id }}"><summary>
 <span><strong>{{ item.title }}</strong><small>{{ item.project_title or ('Project task' if item.project_id else 'Global') }} · {{ item.priority|capitalize }} priority</small></span>
 <span class="row-meta">{{ item.due or '' }} <span class="chip">{{ {'todo':'To do','doing':'In progress','done':'Done'}[item.status] }}</span></span>
 </summary><div class="row-body">{{ task_editor(item,scope,projects,csrf,back) }}</div></details>

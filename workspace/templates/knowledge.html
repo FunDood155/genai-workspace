@@ -16,7 +16,7 @@
 </div>
 <section class="section"><h2>Notes</h2>
 <div class="rows">
-{% for note in notes %}<details class="row"><summary><strong>{{ note.title }}</strong></summary>
+{% for note in notes %}<details class="row" id="note-{{ note.id }}"><summary><strong>{{ note.title }}</strong></summary>
 <div class="row-body">
 <div class="markdown">{{ note.body|markdown }}</div>
 <form class="stack" method="post" action="{{ url_for('pages.save_note') }}">
@@ -39,6 +39,12 @@
 <button {% if embedding_provider == "none" %}disabled{% endif %} name="action" value="{{ 'reset' if doc.status == 'ready' else 'index' }}">
 {{ 'Reindex' if doc.status == 'ready' else 'Continue indexing' if doc.indexed or doc.status == 'failed' else ('Index with Nomic' if embedding_provider == 'ollama' else 'Index with Gemini') }}</button>
 </form>
+<details><summary>Replace document text</summary>
+<form class="stack" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
+{{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}">
+<label>New document text<textarea name="text" rows="4" maxlength="12000" required></textarea></label>
+<button name="action" value="replace">Replace and save text</button>
+</form></details>
 <form class="inline danger-form" method="post" action="{{ url_for('pages.document_action',identity=doc.id) }}">
 {{ token(csrf) }}<input type="hidden" name="return" value="{{ 'project' if project else '' }}"><input type="hidden" name="action" value="delete">
 <label class="checkline"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete document</button>

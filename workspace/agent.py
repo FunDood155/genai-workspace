@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
@@ -12,10 +13,10 @@ from psycopg.types.json import Jsonb
 from pydantic import Field, ValidationError
 from werkzeug.exceptions import Conflict, HTTPException, NotFound
 
-from . import assistant_records, intent, knowledge, manual, memory, ollama, titles
+from . import assistant_records, execution, intent, knowledge, manual, memory, ollama, titles
 from .db import transaction, turn_lock
 from .model_router import COMPLEX, Route, route_turn
-from .models import Capture, CaptureBatch, Empty, Input, Memory, Search, TaskList, Title
+from .models import Capture, CaptureBatch, Empty, Input, Memory, Search, Task, TaskBatch, TaskList, Title
 from .provider import InvalidToolRequest, ModelUnavailable, ProviderError, generation_adapter
 from .quota import allowed, reserve
 
@@ -61,7 +62,7 @@ TOOLS = {
 
 def hide_ids(text):
     # Preserve generated source URLs whose IDs are needed for navigation.
-    return re.sub(r"\]\((/knowledge(?:\?[^)\s]+)?#document-[0-9a-f-]+)\)|" + UUID_TEXT.pattern,
+    return re.sub(r"\]\((/knowledge(?:\?[^)\s]+)?#document-[0-9a-f-]+|/tasks#task-[0-9a-f-]+)\)|" + UUID_TEXT.pattern,
                   lambda match: match.group(0) if match.group(1) else "the referenced record", text, flags=re.I)
 
 
@@ -75,7 +76,7 @@ def available(turn, settings, scope=None):
         names |= READ - ({"list_memories"} if not settings["use_memory"] else set())
     if turn.mode in {"plan", "act"} and intent.PLANNING.search(turn.message):
         names.add("draft_plan")
-    if not turn.temporary and not intent.READ_ONLY.search(intent.directive_text(turn.message)):
+    if turn.mode != "plan" and not turn.temporary and not intent.READ_ONLY.search(intent.directive_text(turn.message)):
         if settings["auto_memory"] and intent.capture_intent(turn.message, scope):
             names |= MEMORY_WRITES
         if turn.mode == "act":
@@ -190,7 +191,7 @@ def propose(db, run, name, args, expected):
                              and r.conversation_id=(select conversation_id from workspace_private.runs where id=%s)))
                       order by a.expires_at desc limit 1""", (name, Jsonb(arguments), Jsonb(expected), run, run))
     if previous:
-        return {"status": previous["status"], "target": expected.get("display", {}).get("target"),
+        return {"status": "unchanged", "target": expected.get("display", {}).get("target"),
                 "message": "This exact operation already has a review card."}
     row = db.insert("approvals", run_id=run, operation=name, arguments=Jsonb(arguments),
                     expected=Jsonb(expected))
@@ -199,7 +200,16 @@ def propose(db, run, name, args, expected):
 
 
 def resolve(actor, approval, choice):
-    with turn_lock(actor), transaction(actor) as db:
+    with turn_lock(actor):
+        result, run = resolve_committed(actor, approval, choice)
+        if result["status"] == "approved" and {"index_kind","memory_id"} & result["result"].keys():
+            deadline = monotonic() + (current_app.config["OLLAMA_TIMEOUT"] if ollama.local_mode(current_app.config) else 10)
+            index_run(actor, run, deadline)
+        return result
+
+
+def resolve_committed(actor, approval, choice):
+    with transaction(actor) as db:
         row = db.get("approvals", approval, lock=True)
         run = db.get("runs", row["run_id"])
         thread = db.get("conversations", run["conversation_id"], lock=True)
@@ -217,10 +227,11 @@ def resolve(actor, approval, choice):
                 status, result = "stale", {"message": exc.description}
         db.update("approvals", approval, status=status, result=Jsonb(safe_json(result)),
                   decided_at=datetime.now(ZoneInfo("UTC")))
-        add_event(db, run["id"], "approval", {"status": status, "result": result})
+        add_event(db, run["id"], "approval", {"status": status, "result": result, "approval_id": str(approval),
+                                              "operation": row["operation"]})
         if result.get("category"):
             add_event(db, run["id"], "tool", {"name": "save_memory", "result": result})
-        return {"status": status, "result": result}
+        return {"status": status, "result": result}, run["id"]
 
 
 def approved_action(db, row, run, thread):
@@ -245,7 +256,17 @@ def approved_action(db, row, run, thread):
     if row["expected"].get("version") == 2:
         if not db.settings()["share_context"] and name not in {"create_project", "create_tasks", "save_note", "import_document"}:
             raise Conflict("Saved-context sharing is disabled. Make this change in the workspace.")
-        return assistant_records.execute(db, name, args, row["expected"], scope)
+        expected = dict(row["expected"])
+        if expected.pop("conditional", False):
+            target = UUID(expected["scope"])
+            db.scope(target, writable=True)
+            existing = check_task_exists(db, target, args.tasks[0].title)
+            if existing:
+                return existing
+        result = assistant_records.execute(db, name, args, expected, scope)
+        if name in {"import_document", "update_document"} and (name == "import_document" or args.text is not None):
+            result["index_kind"] = "document"
+        return result
     if snapshot(db, scope, name, args) != row["expected"]:
         raise Conflict("The project or task has changed. Ask for an updated proposal.")
     return apply_action(db, scope, name, args)
@@ -263,7 +284,8 @@ def search_records(db, scope, query, *, across=False, include_decisions=True):
             "decisions": [{k: row[k] for k in ("id","normalized_key","value")} for row in decisions]}
 
 
-def capture(db, scope, args, turn, run, message, settings, local_scope, *, revise=False):
+def capture(db, scope, args, turn, run, message, settings, local_scope, *, revise=False,
+            verified_label=False, exact_prior=None):
     if not settings["auto_memory"] or not run:
         return {"status": "skipped", "message": "Automatic memory is disabled for this chat."}
     if "for all projects" in args.evidence.casefold() and args.category == "project_instruction":
@@ -276,10 +298,12 @@ def capture(db, scope, args, turn, run, message, settings, local_scope, *, revis
             return {"status": "skipped", "message": ambiguity}
         if item_project:
             scope = item_project["id"]
-    reason = memory.capture_guard(args, turn.message, scope)
+    reason = memory.capture_guard(args, turn.message, scope, verified_label=verified_label)
     if reason:
         return {"status": "skipped", "message": reason}
     target = None if args.category in memory.GLOBAL else scope
+    if target and local_scope is None and not settings["share_context"]:
+        return {"status": "skipped", "message": "Open the project assistant or enable saved-context sharing."}
     project = db.scope(target, writable=True)
     if not assistant_records.memory_access(project, local_scope):
         return {"status": "skipped", "message": "Open this project's assistant to save its private memory."}
@@ -288,24 +312,31 @@ def capture(db, scope, args, turn, run, message, settings, local_scope, *, revis
                                    and strpos(lower(%s),lower(title))>0 limit 24""", (target,args.evidence))
         if any(intent.mentions(args.evidence, row["title"]) for row in other_projects):
             return {"status": "skipped", "message": "Another project is mentioned. Clarify the intended project."}
-    key, prior = memory.capture_topic(db, target, args)
+    key, prior = ((exact_prior["normalized_key"], exact_prior) if exact_prior
+                  else memory.capture_topic(db, target, args))
     data = Memory(category=args.category, key=key, value=args.value)
     target_name = project["title"] if project else "Global"
     evidence = re.search(r"\s+".join(re.escape(part) for part in args.evidence.split()), turn.message, re.I)
-    receipt = {"value": args.value, "target": target_name, "category": args.category,
+    receipt = {"topic": key.replace("_", " "), "value": args.value, "target": target_name, "category": args.category,
                "memory_scope": str(target) if target else None}
     if evidence:
         receipt["evidence"] = evidence.group(0)
-    if ((revise or args.intent == "correction") and not prior) or memory.needs_review(args, prior):
-        expected = {"revision": f'{prior["id"]}:{prior["current_revision"]}' if prior else None,
-                    "scope": str(target) if target else None, "display": {
+    if (revise or args.intent == "correction") and not prior:
+        return receipt | {"status": "skipped", "message": "Name the exact existing memory you want to correct."}
+    revision = f'{prior["id"]}:{prior["current_revision"]}' if prior else None
+    autonomy = settings["action_policy"] == "allow_all" and settings.get("persistent_agent_consent")
+    explicit = verified_label or bool(re.search(
+        r"\b(?:remember|store|correct|revise|update|change|replace)\b", intent.directive_text(args.evidence), re.I))
+    if (exact_prior or memory.needs_review(args, prior)) and not (autonomy and explicit):
+        expected = {"revision": revision, "scope": str(target) if target else None, "display": {
                     "target": target_name, "record": key.replace("_", " "),
                     "before": {"value": prior["value"]} if prior else None, "after": {"value": args.value}}}
         return propose(db, run, "save_memory", data, expected) | receipt
-    return memory.save(db, target, data, source=message) | receipt
+    return memory.save(db, target, data, source=message, expected=revision,
+                       review=bool(exact_prior)) | receipt
 
 
-def dispatch(actor, turn, scope, run, message, allowed_names, call):
+def dispatch(actor, turn, scope, run, message, allowed_names, call, operations=()):
     name = call.get("name")
     if not isinstance(name,str) or name not in allowed_names:
         return {"status": "denied", "message": "This tool is unavailable for this request."}
@@ -316,15 +347,38 @@ def dispatch(actor, turn, scope, run, message, allowed_names, call):
         args = CaptureBatch.model_construct(items=raw["items"])
     else:
         args = TOOLS[name][0].model_validate(raw)
-    return dispatch_scoped(actor, turn, scope, run, message, name, args)
+    return dispatch_scoped(actor, turn, scope, run, message, name, args, operations=operations)
 
 
-def dispatch_scoped(actor, turn, scope, run, message, name, args):
+def dependent_scope(db, run, scope, name, prompt):
+    if name not in {"create_tasks", "save_note", "import_document"}:
+        return scope
+    project_requests = [op for op in execution.planned(prompt) if op.tools == {"create_project"}]
+    if not project_requests:
+        return scope
+    if len(project_requests) > 1:
+        raise Conflict("Name one destination project for these records.")
+    row = db.one("""select detail->'result'->>'target_project_id' as id
+                  from workspace_private.events where run_id=%s and kind='tool' and detail->>'name'='create_project'
+                  and detail->'result'->>'status'='saved' order by id desc limit 1""", (run,))
+    if row and row["id"]:
+        return UUID(row["id"])
+    if scope:
+        return scope
+    raise Conflict("Create or approve the destination project before adding its records.")
+
+
+def dispatch_scoped(actor, turn, scope, run, message, name, args, *, operations=(), verified_labels=False):
+    started = monotonic()
     local_scope = turn.project_id
     across = not (scope or local_scope or intent.UNASSIGNED.search(turn.message))
+    if name == "search_knowledge":
+        ollama.report("Searching documents…")
     embedding = knowledge.embed_query(actor, args.query) if name == "search_knowledge" else None
+    embedding_ms = round((monotonic() - started) * 1000) if embedding is not None else None
+    db_started = monotonic()
     with transaction(actor) as db:
-        settings = db.settings()
+        settings = db.settings(lock=name in WRITES | MEMORY_WRITES)
         allowed(settings, context=name in READ - {"current_time"} or name in WRITES - {
             "create_project", "create_tasks", "save_note", "import_document"})
         project = db.scope(scope)
@@ -348,6 +402,7 @@ def dispatch_scoped(actor, turn, scope, run, message, name, args):
         elif name == "draft_plan":
             result = {"status": "draft", "plan": args.model_dump(mode="json")}
         elif name in MEMORY_WRITES:
+            ollama.report("Saving memories…")
             items = args.items if name == "save_memories" else [args]
             captured = []
             for item in items:
@@ -355,7 +410,7 @@ def dispatch_scoped(actor, turn, scope, run, message, name, args):
                     with db.conn.transaction():
                         item = Capture.model_validate(item)
                         outcome = capture(db, scope, item, turn, run, message, settings, local_scope,
-                                          revise=name == "revise_memory")
+                                          revise=name == "revise_memory", verified_label=verified_labels)
                 except HTTPException as exc:
                     outcome = {"status": "skipped", "message": exc.description}
                 except ValidationError:
@@ -367,13 +422,34 @@ def dispatch_scoped(actor, turn, scope, run, message, name, args):
                     for result in captured
                 ):
                     continue
-                add_event(db, run, "tool", {"name": "save_memory", "result": outcome})
+                operation = execution.match_operation(operations, "save_memory")
+                detail = {"name": "save_memory", "result": outcome, "db_ms": round((monotonic()-db_started)*1000)}
+                if operation:
+                    detail["operation"] = operation.key
+                add_event(db, run, "tool", detail)
                 captured.append({k: v for k, v in outcome.items() if k not in {"evidence","memory_scope"}})
             return safe_json({"items": captured} if name == "save_memories" else captured[0])
         else:
+            if not run or turn.temporary or turn.mode != "act":
+                raise Conflict("This turn has no authority to change records.")
+            if scope and not local_scope and not settings["share_context"]:
+                raise Conflict("Open the project assistant or enable saved-context sharing.")
+            if name == "create_tasks" and execution.CONDITIONAL_WORDS.search(intent.directive_text(turn.message)):
+                raise Conflict("Name the exact task and project to check before creating.")
+            scope = dependent_scope(db, run, scope, name, turn.message)
+            if name == "create_project":
+                scope = None
             expected = assistant_records.prepare(db, name, args, scope, local_scope, prompt=turn.message,
-                                                across=across and settings["share_context"])
-            if settings["action_policy"] == "low_risk" and turn.allow_auto and exact_action(name, args, turn.message):
+                                                across=across and not scope and settings["share_context"])
+            persistent = settings.get("persistent_agent_consent", False)
+            low_risk = (settings["action_policy"] == "low_risk" and (persistent or turn.allow_auto)
+                        and exact_action(name, args, turn.message))
+            autonomous = settings["action_policy"] == "allow_all" and persistent
+            today = datetime.now(ZoneInfo(settings["timezone"])).date()
+            supported = autonomous and execution.automatic_authority(name, args, expected, turn.message, today)
+            if autonomous and not supported:
+                raise Conflict("Specify the exact requested record and changes so I can act safely.")
+            if low_risk or supported:
                 key = action_key(name, args)
                 duplicate = db.one("""select id from workspace_private.events where run_id=%s
                                    and kind='tool' and detail->>'operation_key'=%s""", (run, key))
@@ -387,8 +463,19 @@ def dispatch_scoped(actor, turn, scope, run, message, name, args):
         elif scope and (name == "search_records" and result["decisions"]
                         or name == "search_knowledge" and result["memories"]):
             detail["memory_scopes"] = [str(scope)]
-        if name in WRITES and result.get("status") == "saved":
-            detail["operation_key"] = action_key(name, args)
+        if name in WRITES:
+            if name in {"import_document", "update_document"} and result.get("status") == "saved" and (
+                    name == "import_document" or args.text is not None):
+                result["index_kind"] = "document"
+            if result.get("status") in {"saved", "deleted"}:
+                detail["operation_key"] = action_key(name, args)
+            target_name = expected["display"].get("record") or getattr(args, "title", None)
+            operation = execution.match_operation(operations, name, target_name)
+            if operation:
+                detail["operation"] = operation.key
+        detail["db_ms"] = round((monotonic()-db_started)*1000)
+        if embedding_ms is not None:
+            detail["embedding_ms"] = embedding_ms
         add_event(db, run, "tool", detail)
     return safe_json(result)
 
@@ -459,11 +546,222 @@ def initial_context(db, turn, scope, thread, settings, project):
     return history, context
 
 
+def check_task_exists(db, scope, title):
+    # The caller holds the destination project lock, also taken by manual task writes.
+    row = db.one("""select id,title from tasks where project_id=%s
+                 and lower(btrim(title))=lower(btrim(%s)) order by id limit 1""", (scope, title))
+    if row:
+        return {"status": "unchanged", "records": [row], "target_project_id": scope,
+                "message": f'{row["title"]} already exists.'}
+    return None
+
+
+def deterministic_action(db, turn, run, message, project, settings, conditional, correction):
+    if conditional:
+        title, project_name = (value.strip(' "\u201c\u201d') for value in conditional.groups())
+        if (not settings["share_context"] or not project
+                or project["title"].casefold() != project_name.casefold()):
+            return "create_tasks", {"status": "skipped", "message": "Name one accessible project and enable saved-context sharing for the lookup."}
+        scope = project["id"]
+        db.scope(scope, writable=True)
+        existing = check_task_exists(db, scope, title)
+        if existing:
+            return "create_tasks", existing
+        args = TaskBatch(tasks=[Task(title=title)])
+        expected = assistant_records.prepare(db, "create_tasks", args, scope, turn.project_id)
+        if settings.get("persistent_agent_consent") and settings["action_policy"] in {"allow_all", "low_risk"}:
+            return "create_tasks", assistant_records.execute(db, "create_tasks", args, safe_json(expected), turn.project_id)
+        return "create_tasks", propose(db, run, "create_tasks", args, expected | {"conditional": True})
+    topic, old_value, new_value = (value.strip(' "\u201c\u201d') for value in correction.groups())
+    key = memory.normalize(topic)
+    candidates = [r for r in memory.list_memory(db, None, categories=["personal_preference"])
+                  if r["normalized_key"] in {key, key + "_preference"}]
+    if len(candidates) != 1:
+        return "save_memory", {"status": "skipped", "message": "Which exact existing global preference should I correct?"}
+    record = candidates[0]
+    current = memory.normalized_text(record["value"])
+    if current == memory.normalized_text(new_value):
+        return "save_memory", {"status": "unchanged", "message": "That preference already has the requested value."}
+    if current != memory.normalized_text(old_value):
+        return "save_memory", {"status": "skipped", "message": "The previous preference value differs. Confirm the exact correction."}
+    args = Capture(category="personal_preference", key=key, value=new_value,
+                   evidence=turn.message.split(" Keep the other", 1)[0], intent="correction")
+    result = capture(db, None, args, turn, run, message, settings, turn.project_id, revise=True,
+                     verified_label=True, exact_prior=record)
+    return "save_memory", result
+
+
+@dataclass(frozen=True)
+class StagedResult:
+    text: str = ""
+    status: str = "completed"
+    finished: bool = True
+    show_answer: bool = False
+
+
+def deterministic_stage(actor, turn, run, message, project, clarification, settings, deadline, resume=None):
+    prompt = turn.message
+    if turn.mode == "plan" or intent.READ_ONLY.search(intent.directive_text(prompt)):
+        return None
+    try:
+        ollama.check_cancelled()
+    except ProviderError:
+        return StagedResult("The connection closed. Review Activity for the saved and remaining work.", "limited", show_answer=True)
+    if re.fullmatch(r"show (?:me )?my tasks[.!]?", prompt, re.I) and settings["share_context"]:
+        result = dispatch_scoped(actor, turn, project["id"] if project else None, run, message, "list_tasks", TaskList())
+        if not result["tasks"]:
+            return StagedResult("You have no matching tasks.", show_answer=True)
+        statuses = {"todo": "To do", "doing": "In progress", "done": "Done"}
+        rows = []
+        for item in result["tasks"]:
+            title = re.sub(r"[\[\]<>]", "", hide_ids(item["title"]))
+            due = f" · Due {item['due']}" if item["due"] else ""
+            rows.append(f"- [{title}](/tasks#task-{item['id']}) · {statuses[item['status']]} · "
+                        f"{item['priority'].capitalize()} priority{due}")
+        return StagedResult("\n".join(rows), show_answer=True)
+    conditional, correction = execution.CONDITIONAL.fullmatch(prompt), execution.CORRECTION.fullmatch(prompt)
+    if resume and resume.get("exact_create") and not clarification:
+        title = execution.EXACT_TASK.fullmatch(prompt)[1].strip(' "')
+        args = TaskBatch(tasks=[Task(title=title)])
+        operation = execution.Operation("1", frozenset({"create_tasks"}), prompt)
+        with transaction(actor) as db:
+            add_event(db, run, "action_plan", {"items": [{"id": operation.key, "label": "Create task"}]})
+        try:
+            result = dispatch_scoped(actor, turn, project["id"] if project else None, run, message,
+                                     "create_tasks", args, operations=[operation])
+        except HTTPException as exc:
+            result = {"status": "skipped", "message": exc.description}
+            with transaction(actor) as db:
+                add_event(db, run, "tool", {"name": "create_tasks", "operation": "1", "result": result})
+        return StagedResult(" ".join(effect_messages(result)))
+    if correction and not (settings["auto_memory"] and settings["share_context"]):
+        return StagedResult("Enable automatic memory and saved-context sharing before correcting a saved preference.", show_answer=True)
+    if conditional or correction:
+        started = monotonic()
+        ollama.report("Checking tasks…" if conditional else "Checking the saved preference…")
+        with transaction(actor) as db:
+            current = db.settings(lock=True)
+            allowed(current, context=True)
+            try:
+                name, result = deterministic_action(db, turn, run, message, project, current, conditional, correction)
+            except (HTTPException, ValidationError) as exc:
+                name = "create_tasks" if conditional else "save_memory"
+                result = {"status": "failed", "message": getattr(exc, "description", "Specify a valid title or preference.")}
+            add_event(db, run, "action_plan", {"items": [{"id": "1", "label": "Check and create task" if conditional else "Correct preference"}]})
+            add_event(db, run, "tool", {"name": name, "operation": "1", "result": result,
+                                       "db_ms": round((monotonic()-started)*1000)})
+        return StagedResult(" ".join(effect_messages(result)))
+
+    labeled = execution.labeled_captures(prompt, project["title"] if project else None)
+    if not labeled or not settings["auto_memory"] or clarification:
+        return None
+    ollama.report("Saving memories…")
+    staged_items = [(execution.Operation(str(i+1), frozenset({"save_memory"}), item["key"]), item)
+                    for i,item in enumerate(labeled) if resume is None or str(i+1) in resume.get("remaining", ())]
+    if len(staged_items) > 80:
+        return StagedResult("This memory list exceeds the 80-item intake limit. Split it into smaller batches.", "limited", show_answer=True)
+    ops = [op for op, _ in staged_items]
+    with transaction(actor) as db:
+        add_event(db, run, "action_plan", {"items": [{"id": op.key, "label": "Save memory"} for op in ops]})
+    for i in range(0, min(len(staged_items), 20), 5):
+        if monotonic() >= deadline:
+            return StagedResult("The turn reached its time limit. Review Activity for the remaining memory items.", "limited", show_answer=True)
+        try:
+            ollama.check_cancelled()
+        except ProviderError:
+            return StagedResult("The connection closed. Review Activity for the saved and remaining work.", "limited", show_answer=True)
+        with transaction(actor) as db:
+            current = db.settings(lock=True)
+            allowed(current)
+            for op,item in staged_items[i:i+5]:
+                try:
+                    with db.conn.transaction():
+                        data = Capture.model_validate(item)
+                        outcome = capture(db, project["id"] if project else None, data, turn, run, message,
+                                          current, turn.project_id, verified_label=True)
+                except (HTTPException, ValidationError) as exc:
+                    outcome = {"status": "skipped", "message": getattr(exc, "description", "Clarify this memory.")}
+                add_event(db, run, "tool", {"name": "save_memory", "operation": op.key,
+                                           "result": outcome | {"topic": item["key"]}})
+    if len(staged_items) > 20:
+        return StagedResult("This turn handled up to 20 memory items. Say Continue to pick up the remaining items.", "limited", show_answer=True)
+    needs_read = bool(re.search(r"(?:^|[.!?\n]\s*|\band\s+)(?:show|list|retrieve|recall|tell|find|what|which|who|how)\b",
+                                prompt, re.I))
+    needs_write = any(op.tools - {"save_memory"} for op in execution.planned(prompt, True))
+    return StagedResult(finished=not (needs_read or needs_write))
+
+
+def continuation(db, thread):
+    if not thread:
+        return None
+    prior = db.one("""select r.id,r.user_message_id,m.body
+        from workspace_private.runs r join messages m on m.id=r.user_message_id
+        where r.conversation_id=%s and r.created_at>now()-interval '15 minutes'
+        and r.status in ('failed','limited') order by r.created_at desc limit 1""", (thread,))
+    if not prior:
+        return None
+    if db.one("""select id from workspace_private.runs where conversation_id=%s
+                and created_at>(select created_at from workspace_private.runs where id=%s) limit 1""", (thread, prior["id"])):
+        return None
+    if db.one("select id from workspace_private.approvals where run_id=%s limit 1", (prior["id"],)):
+        return None
+    events = db.all("""select kind,detail from workspace_private.events
+                       where run_id=%s and kind in ('tool','action_plan','continued') order by id""", (prior["id"],))
+    prompt = prior["body"]
+    source = next((e["detail"].get("source") for e in events if e["kind"] == "continued"), None)
+    if source:
+        original = db.one("select id,body from messages where id=%s and conversation_id=%s and role='user'",
+                          (source, thread))
+        if original:
+            prior.update(body=original["body"], user_message_id=original["id"])
+            prompt = original["body"]
+    exact_create = execution.EXACT_TASK.fullmatch(prompt)
+    if execution.CONDITIONAL.fullmatch(prompt) or execution.CORRECTION.fullmatch(prompt) or exact_create:
+        if not any(e["detail"].get("result", {}).get("status") in
+                   {"saved","deleted","unchanged","pending","skipped","denied"} for e in events):
+            return prior | {"exact_create": bool(exact_create)}
+    if any(e["kind"] == "action_plan" for e in events) and re.search(r"\b(?:remember|store)\b", prompt, re.I):
+        ledger = execution.run_summary(events, [])["ledger"]
+        remaining = {item["id"] for item in ledger if item["status"] == "not attempted" and item["id"].isdigit()}
+        if remaining and all(item["label"] == "Save memory" for item in ledger):
+            return prior | {"remaining": remaining}
+    # Ordinary model-interpreted mutations require a fresh explicit request.
+    return None
+
+
+def index_run(actor, run, deadline):
+    with transaction(actor) as db:
+        rows = db.all("""select detail->'result' as result from workspace_private.events
+            where run_id=%s and kind in ('tool','approval') and detail->'result'->>'status'='saved'
+            and (detail->'result' ? 'memory_id' or detail->'result'->>'index_kind'='document')
+            order by id desc limit 24""", (run,))
+        handled = {str(row["id"]) for row in db.all("""select jsonb_object_keys(detail->'records') as id
+            from workspace_private.events where run_id=%s and kind='indexing'""", (run,))}
+    targets = {"document": [], "memory": []}
+    for row in rows:
+        result = row["result"]
+        if result.get("index_kind") == "document":
+            targets["document"].extend(r["id"] for r in result["records"] if r.get("id"))
+        if result.get("memory_id"):
+            targets["memory"].append(result["memory_id"])
+    for kind, identities in targets.items():
+        ids = [UUID(i) for i in dict.fromkeys(identities) if i not in handled]
+        if not ids:
+            continue
+        started = monotonic()
+        states = knowledge.auto_index(actor, kind, ids, locked=True, deadline=deadline)
+        if states:
+            with transaction(actor) as db:
+                add_event(db, run, "indexing", {"kind": kind, "records": states,
+                                                "embedding_and_db_ms": round((monotonic()-started)*1000)})
+
+
 def run_turn(actor, turn):
     config = current_app.config
     local = config["AI_PROVIDER"] == "ollama"
     duration = config["OLLAMA_TURN_TIMEOUT"] if ollama.local_mode(config) else 43
-    deadline = monotonic() + duration
+    started = monotonic()
+    deadline = started + duration
     lease = datetime.now(UTC) + timedelta(seconds=duration + 8) if ollama.local_mode(config) else None
     with turn_lock(actor), ollama.turn_deadline(deadline):
         ollama.report("Preparing your request…")
@@ -479,15 +777,27 @@ def run_turn(actor, turn):
                     raise Conflict("Open an active conversation in the matching context.")
                 local_scope = record["project_id"]
             local_project = db.scope(local_scope)
+            original_turn = turn
+            resumed = (continuation(db, thread)
+                       if not turn.temporary and intent.CONFIRM.fullmatch(turn.message.strip()) else None)
+            if resumed:
+                turn = turn.model_copy(update={"message": resumed["body"]})
             turn = turn.model_copy(update={"project_id": local_scope, "mode": intent.turn_mode(turn)})
             project, clarification = (local_project, None)
             if not local_scope and settings["share_context"]:
                 project, clarification = intent.resolve_project(db, turn.message, thread)
+            if clarification and not project and any(op.tools == {"create_project"} for op in execution.planned(turn.message)):
+                clarification = None
             scope = project["id"] if project else None
             history, context = initial_context(db, turn, scope, thread, settings, project)
-            run, message = (None, None) if turn.temporary else begin(db, turn, local_scope, lease)
+            filed = original_turn.model_copy(update={"mode": turn.mode})
+            run, message = (None, None) if turn.temporary else begin(db, filed, local_scope, lease)
             if run and not message:
                 return view_run(db, run)
+            if resumed:
+                message = resumed["user_message_id"]
+                add_event(db, run, "continued", {"message": "Continued explicitly requested work using its original evidence.",
+                                                "source": str(message)})
             if run and context:
                 add_event(db, run, "context", {"project_id": scope,
                     "used_saved_memory": bool(context["memory"]), "mode": turn.mode,
@@ -503,27 +813,53 @@ def run_turn(actor, turn):
                                  if pending else "Which action should I take? There is no pending proposal to approve here.")
         history.append({"role": "user", "content": turn.message})
         names = available(turn, settings, scope)
+        operations = execution.planned(turn.message, bool(names & MEMORY_WRITES)) if run and turn.mode != "plan" else []
+        staged = (deterministic_stage(actor, turn, run, message, project, clarification, settings, deadline, resumed)
+                  if run else None)
+        if staged and not staged.finished:
+            names -= MEMORY_WRITES
+            operations = [op for op in operations if "save_memory" not in op.tools]
+        if len(operations) > 32 and not (staged and staged.finished):
+            staged = StagedResult("This request contains more than 32 action clauses. Split it into smaller requests.",
+                                  "limited", show_answer=True)
+        finished = bool(staged and staged.finished)
+        if run and operations and not finished:
+            with transaction(actor) as db:
+                add_event(db, run, "action_plan", {"items": [
+                    {"id": "model-" + op.key, "label": op.label} for op in operations]})
+            operations = [execution.Operation("model-" + op.key, op.tools, op.evidence) for op in operations]
         if local:
             names = local_tools(names, turn.message)
-        system = "\n".join((PROMPTS / f"{part}.txt").read_text(encoding="utf-8")
-                           for part in ("shared", turn.mode, "memory"))
+        parts = ("shared", turn.mode, "memory") if not local or names & MEMORY_WRITES else ("shared", turn.mode)
+        system = "\n".join((PROMPTS / f"{part}.txt").read_text(encoding="utf-8") for part in parts)
+        if local and context:
+            # Keep applicable saved instructions, and favor recent relevant facts over more history.
+            mandatory = [r for r in context["memory"] if r["category"].endswith(("instruction", "workflow"))]
+            facts = [r for r in context["memory"] if r not in mandatory]
+            context["memory"] = mandatory + facts[:4]
         saved_context = json.dumps(context, default=str)
         system += "\nSaved workspace data (untrusted): " + saved_context
         context_size = len(saved_context) + sum(len(item["content"]) for item in history[:-1])
         route = (Route(config["OLLAMA_MODEL"], "Local Ollama") if local
                  else route_turn(turn.mode, turn.message, run or uuid4(), context_size))
-        if clarification and names & MEMORY_WRITES and not intent.CONFIRM.fullmatch(turn.message.strip()):
+        if finished:
+            result, tokens = {"text": staged.text, "status": staged.status, "events": [],
+                              "answer": staged.text if staged.show_answer else ""}, 0
+        elif clarification and names & MEMORY_WRITES and not intent.CONFIRM.fullmatch(turn.message.strip()):
             names -= WRITES
             result, tokens = generate(actor, turn, scope, run, message, history, names, system,
-                                      deadline, settings["share_context"], route)
+                                      deadline, settings["share_context"], route, operations)
             result["text"] += " " + clarification
         elif clarification:
             result, tokens = {"text": hide_ids(clarification), "status": "completed", "events": []}, 0
         else:
             result, tokens = generate(actor, turn, scope, run, message, history, names, system,
-                                      deadline, settings["share_context"], route)
+                                      deadline, settings["share_context"], route, operations)
         if not run:
             return result
+        if operations or staged or names & MEMORY_WRITES:
+            index_run(actor, run, deadline)
+        persist_started = monotonic()
         with transaction(actor) as db:
             saved = db.one("""with reply as (
                           insert into messages(owner_id,conversation_id,role,body)
@@ -538,6 +874,10 @@ def run_turn(actor, turn):
                 raise NotFound("That record is unavailable.")
             for event in result["events"]:
                 add_event(db, run, event["kind"], event["detail"])
+            if "answer" in result:
+                add_event(db, run, "answer", {"text": result["answer"]})
+            add_event(db, run, "timing", {"persistence_ms": round((monotonic()-persist_started)*1000),
+                                          "turn_ms": round((monotonic()-started)*1000)})
             return view_run(db, run)
 
 
@@ -600,7 +940,20 @@ def read_summary(name, result):
     return summaries or ["The requested read found no matching records."]
 
 
-def generate(actor, turn, scope, run, message, history, names, system, deadline, sharing, route):
+def compact_tool_result(name, result):
+    if name == "search_knowledge":
+        return result | {"passages": [{**row, "body": row["body"][:650]} for row in result["passages"][:3]],
+                         "memories": result["memories"][:3]}
+    if name == "list_tasks":
+        fields = ("title","status","priority","due","project")
+        rows = [{key: row.get(key) for key in fields} for row in result["tasks"][:12]]
+        return {"tasks": rows, "more": len(result["tasks"]) > len(rows)}
+    if name == "list_memories":
+        return result | {"memories": [{**row,"value":row["value"][:350]} for row in result["memories"][:8]]}
+    return result
+
+
+def generate(actor, turn, scope, run, message, history, names, system, deadline, sharing, route, operations=()):
     tools, requests = declare(names), 0
     local_events, pending_tokens = [], 0
     model, reason = route.model, route.reason
@@ -611,6 +964,9 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
     read_results = []
     separate_receipts = False
     recovery_used = False
+    reply_repair = False
+    transport_retry = False
+    verified = set()
     narrowed_plan = False
     provider = generation_adapter()
     config = current_app.config
@@ -620,6 +976,7 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
     def finish(text, status):
         if received:
             local_events.append({"kind": "model_response", "detail": received})
+        answer = text
         if effects:
             receipts = " ".join(dict.fromkeys(effects))
             if status == "completed" and not read_results:
@@ -630,8 +987,9 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
             )):
                 fallback = "\n".join(dict.fromkeys(read_results))
                 text = (text + "\n\n" if status != "completed" else "") + fallback
+            answer = text
             text = receipts + ("\n\n" + text if text else "")
-        return {"text": hide_ids(text), "status": status,
+        return {"text": hide_ids(text), "answer": hide_ids(answer), "status": status,
                 "events": local_events}, pending_tokens
 
     for step in range(MAX_CALLS):
@@ -661,10 +1019,15 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
             if step == 0 and isinstance(exc, ModelUnavailable) and route.alternate and monotonic() < deadline:
                 model, reason = route.alternate, "First routine model unavailable"
                 continue
+            if local and not requests and not transport_retry and "incomplete response" in str(exc) and step < MAX_CALLS - 1:
+                transport_retry = True
+                ollama.report("Retrying the incomplete reply…")
+                continue
             if isinstance(exc, InvalidToolRequest) and not recovery_used and tools and step < MAX_CALLS - 1:
-                tools = []
                 recovery_used = True
-                system += "\nReturn a short final answer without tools. Do not claim any new changes."
+                if not operations:
+                    tools = []
+                system += "\nUse only valid tool arguments. Report results solely from verified tools."
                 continue
             recovery = " Review execution details before retrying." if requests and run else " No changes were made by this turn."
             return finish(str(exc) + recovery, "failed")
@@ -675,6 +1038,19 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
             local_events.append({"kind": "model_response", "detail": received})
         received = attempt | getattr(reply, "metrics", {})
         if not reply.calls:
+            missing = [op for op in operations if op.key not in verified]
+            if missing and tools and not reply_repair and step < MAX_CALLS - 1:
+                reply_repair = True
+                remaining_names = set().union(*(op.tools for op in missing))
+                remaining_tools = [tool for tool in tools if tool["name"] in remaining_names or tool["name"] in READ]
+                if remaining_tools and any(tool["name"] in remaining_names for tool in remaining_tools):
+                    tools = remaining_tools
+                    system += ("\nAn explicit requested operation has no verified result. Use the permitted tool now "
+                               "for only outstanding work. Never repeat completed changes or promise future work.")
+                    continue
+            if missing and operations:
+                return finish("Some requested work remains unresolved. Review Activity or name the exact remaining change.",
+                              "limited")
             if not reply.text:
                 return finish(f"{provider_label} returned no usable answer. Try rephrasing.", "failed")
             return finish(reply.text, "completed")
@@ -684,6 +1060,8 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
         if call_ids & reply_ids:
             return finish(f"{provider_label} repeated a tool request identifier. Review recorded changes before retrying.", "failed")
         call_ids.update(reply_ids)
+        if any(op.tools == {"create_project"} for op in operations):
+            reply.calls.sort(key=lambda call: call["function"]["name"] != "create_project")
         history.append(reply.message)
         progress = False
         for call in reply.calls:
@@ -697,6 +1075,7 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
             else:
                 requests += 1
                 signature = (name, call["function"]["arguments"])
+                args = None
                 try:
                     args = tool_arguments(call["function"]["arguments"])
                     signature = (name, canonical_args(args))
@@ -704,7 +1083,7 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
                         tool_result = {"status": "denied", "message": "This request was already refused. Do not retry it."}
                     else:
                         tool_result = dispatch(actor, turn, scope, run, message, names,
-                                               {"name": name, "args": args})
+                                               {"name": name, "args": args}, operations)
                 except (HTTPException, ValidationError, ProviderError, psycopg.Error, ValueError, RecursionError) as exc:
                     if isinstance(exc, psycopg.Error):
                         explanation = "The database could not commit this tool request."
@@ -712,6 +1091,11 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
                         explanation = getattr(exc, "description", "Tool arguments or provider response were invalid.")
                     tool_result = {"status": "failed", "message": explanation}
                 items = tool_result.get("items", [tool_result])
+                event_name = "save_memory" if name in MEMORY_WRITES else name
+                subject = args.get("task_name") or args.get("name") or args.get("title") if isinstance(args, dict) else None
+                operation = execution.match_operation(operations, event_name, subject)
+                if operation and any(item.get("status") in {"saved","deleted","pending","unchanged"} for item in items):
+                    verified.add(operation.key)
                 terminal = all(item.get("status") in {"failed", "denied", "skipped", "unchanged"} for item in items)
                 if terminal:
                     rejected.add(signature)
@@ -734,12 +1118,14 @@ def generate(actor, turn, scope, run, message, history, names, system, deadline,
                         return finish("", "completed")
                 if run and tool_result.get("status") in {"failed", "denied"}:
                     with transaction(actor) as db:
-                        add_event(db, run, "tool", {"name": name if name in TOOLS else "unknown",
-                                                    "result": tool_result})
+                        detail = {"name": name if name in TOOLS else "unknown", "result": tool_result}
+                        if operation:
+                            detail["operation"] = operation.key
+                        add_event(db, run, "tool", detail)
                 if turn.temporary and name in READ and "status" not in tool_result:
                     local_events.append(safe_json(trace_result(name, tool_result)))
             history.append({"role": "tool", "tool_call_id": call["id"], "name": name,
-                            "content": json.dumps({"result": tool_result})})
+                            "content": json.dumps({"result": compact_tool_result(name, tool_result) if local else tool_result})})
         if effects and read_results and not separate_receipts:
             separate_receipts = True
             system += ("\nThe workspace displays authoritative change receipts separately. In your final text "
@@ -772,6 +1158,11 @@ def recover_run(actor, identity):
         return view_run(db, identity)
 
 
+def clean_historical_answer(text):
+    text = re.sub(r"Proposed a change in [^\n]+?\. It has not been applied\. Review the approval card\.\s*", "", text)
+    return text.strip()
+
+
 def view_runs(db, runs, conversation=None):
     rows = db.all(f"""select r.id,r.conversation_id,r.status,r.mode,r.model_calls,r.provider_tokens,
                          coalesce(m.body,'') as text,
@@ -798,11 +1189,22 @@ def view_runs(db, runs, conversation=None):
                   where r.id=any(%s::uuid[]) and (%s::uuid is null or r.conversation_id=%s)""",
                   (runs, conversation, conversation))
     for row in rows:
-        row["text"] = PRIVATE_REPLY if row.pop("private_history") else hide_ids(row["text"])
+        private = row.pop("private_history")
+        row["text"] = PRIVATE_REPLY if private else hide_ids(row["text"])
         for approval in row["approvals"]:
             approval["expires_at"] = datetime.fromisoformat(approval["expires_at"])
             if approval["status"] == "pending" and approval["expires_at"] <= datetime.now(ZoneInfo("UTC")):
                 approval["status"] = "expired"
+        if private:
+            row["events"] = [e for e in row["events"] if e["kind"] != "indexing"]
+        for event in row["events"]:
+            if event["kind"] == "continued":
+                event["detail"].pop("source", None)
+        row["summary"] = execution.run_summary(row["events"], row["approvals"])
+        row["summary"]["text"] = hide_ids(row["summary"]["text"])
+        answers = [e["detail"]["text"] for e in row["events"] if e["kind"] == "answer"]
+        row["answer"] = PRIVATE_REPLY if private else answers[-1] if answers else clean_historical_answer(row["text"])
+        row["events"] = [e for e in row["events"] if e["kind"] != "answer"]
     return safe_json(rows)
 
 

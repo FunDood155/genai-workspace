@@ -50,6 +50,8 @@ def test_ten_question_retrieval_evaluation(app,ready,corpus,provider):
 
 def test_keyword_fallback_failed_index_duplicate_delete(app,ready,signed,provider):
     client=signed[0]
+    with app.app_context(),transaction(ready) as db:
+        db.execute("update workspace_private.settings set auto_index=false")
     def payload():
         return {"file":(BytesIO(b"session expiry must be sixty minutes"),"scope.txt")}
     assert form(client,"/documents",payload(),content_type="multipart/form-data").status_code==302

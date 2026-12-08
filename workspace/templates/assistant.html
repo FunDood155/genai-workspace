@@ -1,15 +1,18 @@
 <div class="chat-history main-scroll" id="history" tabindex="0" aria-label="Conversation history">
 <div class="chat-stream" id="stream">
 {% if not messages %}<section id="chat-empty" class="chat-empty">
-<span class="brand-mark">{{ icon('spark') }}</span>
 <h2>What are you working on?</h2>
-<p>Discuss ideas, plan the next steps, or ask for a workspace change.</p>
+<div class="prompt-suggestions" aria-label="Prompt suggestions">
+{% for prompt in ['Show my tasks', 'Plan my day', 'Remember a preference'] %}
+<button type="button" data-prompt="{{ prompt }}" {% if ai_notice %}disabled{% endif %}>{{ prompt }}</button>
+{% endfor %}
+</div>
 </section>{% endif %}
 {% for run in older_approvals %}<section class="run-placeholder" data-run="{{ run.id }}" data-review="yes"></section>{% endfor %}
 {% for item in messages %}
 <article class="message {{ item.role }}"><small>{{ 'You' if item.role == 'user' else 'Assistant' }}</small>
 <div class="markdown">{{ item.body|markdown if item.role == 'assistant' else item.body }}</div>
-{% if item.run_id %}<div class="run-placeholder" data-run="{{ item.run_id }}" {% if item.has_approvals %}data-review="yes"{% endif %}></div>{% endif %}</article>
+{% if item.run_id %}<div class="run-placeholder" data-run="{{ item.run_id }}" {% if item.has_approvals or item.has_results %}data-review="yes"{% endif %}></div>{% endif %}</article>
 {% endfor %}
 </div></div>
 <div class="composer-wrap">
@@ -23,10 +26,11 @@
 {% if ai_notice %}<p class="help" id="ai-notice">{{ ai_notice }} <a href="{{ url_for('pages.settings') }}">Settings</a></p>{% endif %}
 {% if thread and thread.archived %}<p class="help" id="archived-notice">Restore this conversation to continue it.</p>{% endif %}
 <label class="visually-hidden" for="message-input">Message</label>
-<textarea id="message-input" name="message" maxlength="12000" rows="3" placeholder="Message GenAI Workspace" required>{{ prefill }}</textarea>
+<textarea id="message-input" name="message" maxlength="12000" rows="3" placeholder="Ask anything or get something done…" required>{{ prefill }}</textarea>
 <div class="composer-actions">
-{% if auto_policy == 'low_risk' %}<label class="checkline" id="auto-option"><input name="allow_auto" type="checkbox"> Allow exact low-risk creates this turn</label>{% endif %}
+{% if auto_policy == 'low_risk' and not persistent_policy %}<label class="checkline" id="auto-option"><input name="allow_auto" type="checkbox"> Allow exact low-risk creates this turn</label>{% endif %}
 <span class="help composer-hint">Shift+Enter for a new line</span>
+<button type="button" id="cancel-turn" hidden>Stop</button>
 <button class="primary send-button" id="send-button" type="submit" aria-label="Send" title="Send"
         {% if ai_notice or thread and thread.archived %}disabled{% endif %}>{{ icon('arrow-up') }}</button>
 </div>

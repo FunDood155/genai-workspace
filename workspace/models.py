@@ -50,7 +50,7 @@ class Settings(Input):
     share_context: bool = False
     auto_memory: bool = False
     use_memory: bool = True
-    action_policy: Literal["approval", "low_risk"] = "approval"
+    action_policy: Literal["approval", "low_risk", "allow_all"] = "approval"
 
     @field_validator("timezone")
     @classmethod
